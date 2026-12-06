@@ -21,6 +21,8 @@ const (
 	autoLowMemCooldown       = 3 * time.Minute
 	acMaintenanceInterval    = 10 * time.Second
 	dcMaintenanceInterval    = 20 * time.Second
+	acCapEnforceInterval     = 4 * time.Second
+	dcCapEnforceInterval     = 8 * time.Second
 	winEpochDiff100ns        = int64(116444736000000000)
 )
 
@@ -75,6 +77,7 @@ type Governor struct {
 	lastISLCClean     time.Time
 	lastHouseKeeping  time.Time
 	lastSlowMaint     time.Time
+	lastCapEnforce    time.Time
 	lastReport        *ReapReport
 	sessionCleanCount int
 	sessionFreedMB    float64
@@ -111,7 +114,7 @@ func NewGovernor(
 	reaper.SetCleanAreas(cfg.CleanAreas)
 	snapshotter.SetRuleLists(cfg.WhitelistRules, cfg.BlacklistRules, cfg.DisabledCoreWhitelist, cfg.BlacklistThrottleForeground)
 	if extGuard != nil {
-		extGuard.SetPersistentCapRules(cfg.ProcessMemoryCapsMB)
+		extGuard.SetPolicy(cfg.ProcessMemoryCapsMB, cfg.MemoryCapMode, cfg.MemoryCapAggregateMultiProc)
 	}
 	initPower := winapi.QuerySystemPower()
 	return &Governor{
@@ -216,6 +219,9 @@ func (g *Governor) ApplyPolicy(cfg config.Config) {
 	g.reaper.SetEcoCPUCeilingPct(cfg.EcoCPUCeilingPct)
 	g.reaper.SetCleanAreas(cfg.CleanAreas)
 	g.snapshotter.SetRuleLists(cfg.WhitelistRules, cfg.BlacklistRules, cfg.DisabledCoreWhitelist, cfg.BlacklistThrottleForeground)
+	if g.extGuard != nil {
+		g.extGuard.SetPolicy(cfg.ProcessMemoryCapsMB, cfg.MemoryCapMode, cfg.MemoryCapAggregateMultiProc)
+	}
 
 	if prioChanged {
 		if updated := g.ledger.ApplyEcoPriorityToExisting(); updated > 0 {
@@ -233,7 +239,8 @@ func (g *Governor) ApplyPolicy(cfg config.Config) {
 	if snap, err := g.snapshotter.Capture(false); err == nil {
 		g.ledger.PruneDead(snap.AliveKeys)
 		if g.extGuard != nil {
-			g.extGuard.EnforcePersistentCaps(snap)
+			res := g.extGuard.EnforcePersistentCaps(snap)
+			g.recordCapEnforcement(res)
 		}
 
 		// Restore any dyed process that is now newly protected (e.g. added to Whitelist or Core Whitelist),
@@ -372,7 +379,8 @@ func (g *Governor) Start() error {
 			g.mu.Unlock()
 		}
 		if g.extGuard != nil {
-			g.extGuard.EnforcePersistentCaps(snap)
+			res := g.extGuard.EnforcePersistentCaps(snap)
+			g.recordCapEnforcement(res)
 		}
 		if blCount, names := g.enforceBlacklistSnapshot(snap, pol.BlacklistThrottleForeground); blCount > 0 {
 			g.activity.Add(ActivityRule, fmt.Sprintf("启动黑名单强制节能 %d 个进程", blCount), summarizeNames(names, blCount))
@@ -1430,6 +1438,7 @@ func (g *Governor) runPeriodicMaintenanceLoop() {
 			pol := g.policy
 			onBat := g.powerState.OnBattery || g.powerState.BatterySaverOn
 			lastSlow := g.lastSlowMaint
+			lastCap := g.lastCapEnforce
 			lastHK := g.lastHouseKeeping
 			g.mu.Unlock()
 
@@ -1437,6 +1446,26 @@ func (g *Governor) runPeriodicMaintenanceLoop() {
 				now := time.Now()
 				g.notifyTrayRefresh()
 				g.checkFastThresholdTrigger()
+
+				// Fast memory-cap guard cadence (4s AC / 8s DC) whenever cap rules exist.
+				if g.extGuard != nil && g.extGuard.HasCapRules() {
+					capInt := acCapEnforceInterval
+					if onBat {
+						capInt = dcCapEnforceInterval
+					}
+					if paused, _ := g.IsPaused(); !paused && (lastCap.IsZero() || now.Sub(lastCap) >= capInt) {
+						g.mu.Lock()
+						g.lastCapEnforce = now
+						g.mu.Unlock()
+						if snap, err := g.snapshotter.Capture(false); err == nil {
+							res := g.extGuard.EnforcePersistentCaps(snap)
+							if res.NewlyCapped > 0 || res.Trimmed > 0 {
+								g.recordCapEnforcement(res)
+								g.notifyStateChange()
+							}
+						}
+					}
+				}
 
 				slowInterval := acMaintenanceInterval
 				if onBat {
@@ -1448,11 +1477,6 @@ func (g *Governor) runPeriodicMaintenanceLoop() {
 					g.mu.Unlock()
 
 					_ = g.CurrentPowerState()
-					if g.extGuard != nil && g.extGuard.HasCapRules() {
-						if snap, err := g.snapshotter.Capture(false); err == nil {
-							g.extGuard.EnforcePersistentCaps(snap)
-						}
-					}
 					g.checkSlowAutoTriggers()
 				}
 
@@ -1656,6 +1680,17 @@ func (g *Governor) notifyAutoCleanDone(rep *ReapReport) {
 	g.mu.Unlock()
 	if fn != nil {
 		fn(rep)
+	}
+}
+
+func (g *Governor) recordCapEnforcement(res CapEnforcementSummary) {
+	if res.Trimmed > 0 {
+		detail := summarizeNames(res.TrimmedNames, res.Trimmed)
+		g.logf("[MemCap] Trimmed %d over-limit process(es) (%s)", res.Trimmed, detail)
+		g.activity.Add(ActivityRule, fmt.Sprintf("内存限额超标回收 %d 个实例", res.Trimmed), detail)
+	} else if res.NewlyCapped > 0 {
+		g.logf("[MemCap] Armed memory cap on %d process(es)", res.NewlyCapped)
+		g.activity.Add(ActivityRule, fmt.Sprintf("内存限额生效 %d 个实例", res.NewlyCapped), "")
 	}
 }
 

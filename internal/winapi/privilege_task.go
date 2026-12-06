@@ -15,6 +15,7 @@ import (
 const (
 	SeIncreaseQuotaPrivilege        uint32 = 5
 	SeProfileSingleProcessPrivilege uint32 = 13
+	SeDebugPrivilege                uint32 = 20
 
 	autostartTaskName          = "VeilMem_Autostart"
 	taskCreateOrUpdate uintptr = 6
@@ -46,6 +47,8 @@ func init() {
 func EnableRequiredPrivileges() error {
 	errProf := adjustPrivilege(SeProfileSingleProcessPrivilege, true)
 	errQuota := adjustPrivilege(SeIncreaseQuotaPrivilege, true)
+	// Best-effort SeDebugPrivilege allows least-privilege quota handles on sandboxed renderer processes.
+	_ = adjustPrivilege(SeDebugPrivilege, true)
 	if errProf != nil && errQuota != nil {
 		return fmt.Errorf("请以管理员身份运行（缺少内核内存列表清理特权: %v）", errProf)
 	}

@@ -349,3 +349,78 @@ func TestRuleMatchingAndEcoPolicyHelpers(t *testing.T) {
 		t.Fatalf("processAgeFromFiletime = %v, want ~10s", age)
 	}
 }
+
+func TestComputePerPIDBudgetsAndGovernorPolicySync(t *testing.T) {
+	// Multi-process app over aggregate 512 MB budget:
+	// 3 big processes (700 + 300 + 200 = 1200 MB) + 2 tiny helpers (16 + 16 = 32 MB)
+	procs := []ProcEntry{
+		{Key: ProcKey{PID: 1, CreateTime: 1}, LowerName: "msedge.exe", PrivateWSBytes: 700 << 20},
+		{Key: ProcKey{PID: 2, CreateTime: 1}, LowerName: "msedge.exe", PrivateWSBytes: 300 << 20},
+		{Key: ProcKey{PID: 3, CreateTime: 1}, LowerName: "msedge.exe", PrivateWSBytes: 200 << 20},
+		{Key: ProcKey{PID: 4, CreateTime: 1}, LowerName: "msedge.exe", PrivateWSBytes: 16 << 20},
+		{Key: ProcKey{PID: 5, CreateTime: 1}, LowerName: "msedge.exe", PrivateWSBytes: 16 << 20},
+	}
+
+	aggBudgets := ComputePerPIDBudgets(procs, 512, true)
+	sumAgg := 0
+	for _, p := range procs {
+		b := aggBudgets[p.Key]
+		if b < absMinPerPIDFloorMB {
+			t.Fatalf("PID %d budget %d below floor", p.Key.PID, b)
+		}
+		sumAgg += b
+	}
+	if sumAgg > 520 {
+		t.Fatalf("aggregated budgets sum = %d MB, expected ~<=512 MB (map=%v)", sumAgg, aggBudgets)
+	}
+	if !(aggBudgets[procs[0].Key] > aggBudgets[procs[1].Key] && aggBudgets[procs[1].Key] > aggBudgets[procs[2].Key]) {
+		t.Fatalf("expected proportional budget ordering for big instances, got %v", aggBudgets)
+	}
+
+	// Non-aggregate mode gives every instance the full 512 MB cap.
+	perBudgets := ComputePerPIDBudgets(procs, 512, false)
+	for _, p := range procs {
+		if perBudgets[p.Key] != 512 {
+			t.Fatalf("non-aggregate PID %d budget = %d, want 512", p.Key.PID, perBudgets[p.Key])
+		}
+	}
+
+	// Under-budget aggregate mode keeps every PID's budget >= current WS (no unnecessary trim).
+	smallProcs := []ProcEntry{
+		{Key: ProcKey{PID: 10, CreateTime: 1}, PrivateWSBytes: 200 << 20},
+		{Key: ProcKey{PID: 11, CreateTime: 1}, PrivateWSBytes: 100 << 20},
+	}
+	underBudgets := ComputePerPIDBudgets(smallProcs, 512, true)
+	if underBudgets[smallProcs[0].Key] < 200 || underBudgets[smallProcs[1].Key] < 100 {
+		t.Fatalf("under-budget caps should stay above current WS, got %v", underBudgets)
+	}
+
+	// Regression test: Governor.ApplyPolicy MUST hot-sync ProcessMemoryCapsMB + mode into ExtGuard.
+	snap := NewSnapshotter()
+	led := NewLedger()
+	reap := NewReaper(snap, led)
+	ext := NewExtGuard(nil)
+	cfg := config.Default()
+	gov := NewGovernor(snap, led, reap, ext, cfg, nil)
+
+	if ext.HasCapRules() {
+		t.Fatal("expected no initial cap rules")
+	}
+	cfg.ProcessMemoryCapsMB = map[string]int{"*edge*.exe": 512}
+	cfg.MemoryCapMode = config.MemoryCapModeHardCommit
+	cfg.MemoryCapAggregateMultiProc = false
+	gov.ApplyPolicy(cfg)
+
+	if !ext.HasCapRules() {
+		t.Fatal("ApplyPolicy failed to sync ProcessMemoryCapsMB into ExtGuard")
+	}
+	if got := ext.PersistentCapForName("msedge.exe"); got != 512 {
+		t.Fatalf("PersistentCapForName(msedge.exe) via wildcard = %d, want 512", got)
+	}
+	if ext.CapMode() != config.MemoryCapModeHardCommit {
+		t.Fatalf("ExtGuard.CapMode() = %q, want %q", ext.CapMode(), config.MemoryCapModeHardCommit)
+	}
+	if ext.AggregateMultiProc() {
+		t.Fatal("expected ExtGuard.AggregateMultiProc() == false after ApplyPolicy")
+	}
+}

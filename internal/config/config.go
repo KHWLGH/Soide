@@ -114,6 +114,16 @@ func IsValidEcoPriority(p string) bool {
 	return p == EcoPriorityBelowNormal || p == EcoPriorityIdle
 }
 
+// Memory cap enforcement strategies persisted in config.json.
+const (
+	MemoryCapModeWorkingSet = "working_set" // Default: cap physical RAM (Working Set) + active trim, zero OOM crash
+	MemoryCapModeHardCommit = "hard_commit" // Strict: Working Set cap + Job Object virtual Commit hard limit
+)
+
+func IsValidMemoryCapMode(m string) bool {
+	return m == MemoryCapModeWorkingSet || m == MemoryCapModeHardCommit
+}
+
 // Tray click action identifiers persisted in config.json.
 const (
 	TrayActionFlyout      = "flyout"
@@ -176,6 +186,8 @@ type Config struct {
 	DisabledCoreWhitelist       []string       `json:"disabled_core_whitelist,omitempty"`
 	CustomExclusions            []string       `json:"custom_exclusions"`
 	ProcessMemoryCapsMB         map[string]int `json:"process_memory_caps_mb"`
+	MemoryCapMode               string         `json:"memory_cap_mode"`                 // "working_set" (default) or "hard_commit"
+	MemoryCapAggregateMultiProc bool           `json:"memory_cap_aggregate_multi_proc"` // true (default): enforce cap across combined RAM of multi-process apps
 }
 
 func Default() Config {
@@ -218,6 +230,8 @@ func Default() Config {
 		DisabledCoreWhitelist:       []string{},
 		CustomExclusions:            []string{},
 		ProcessMemoryCapsMB:         map[string]int{},
+		MemoryCapMode:               MemoryCapModeWorkingSet,
+		MemoryCapAggregateMultiProc: true,
 	}
 }
 
@@ -444,10 +458,16 @@ func (c *Config) Normalize() {
 	for k, mb := range c.ProcessMemoryCapsMB {
 		name := strings.ToLower(strings.TrimSpace(k))
 		if name != "" && mb >= 64 {
+			if mb > 65536 {
+				mb = 65536
+			}
 			normCaps[name] = mb
 		}
 	}
 	c.ProcessMemoryCapsMB = normCaps
+	if !IsValidMemoryCapMode(c.MemoryCapMode) {
+		c.MemoryCapMode = MemoryCapModeWorkingSet
+	}
 }
 
 // AddWhitelistRule inserts or enables a pattern in WhitelistRules and removes any conflicting Blacklist entry.

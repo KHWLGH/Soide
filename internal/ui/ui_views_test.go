@@ -56,6 +56,7 @@ func TestAllVectorSVGIconsSupported(t *testing.T) {
 		"icoArrowLeftRight": icoArrowLeftRight,
 		"icoBell":           icoBell,
 		"icoSparkles":       icoSparkles,
+		"icoInfo":           icoInfo,
 	}
 	for name, svg := range all {
 		if svg == nil {
@@ -209,7 +210,7 @@ func TestShellViewsRenderAcrossAllTabs(t *testing.T) {
 	s.intervalMinEdit = "45"
 
 	dumpDir := os.Getenv("VEILMEM_DUMP_DIR")
-	tabNames := []string{"overview", "process", "rules", "log", "settings"}
+	tabNames := []string{"overview", "process", "rules", "log", "settings", "about"}
 
 	// Test Tray Flyout popover rendering + verify ALL 3 dropdown menus open strictly without covering buttons
 	ftt := ui.NewTester(s.renderTrayFlyout, flyoutWidth, 500)
@@ -258,9 +259,9 @@ func TestShellViewsRenderAcrossAllTabs(t *testing.T) {
 		s.flyoutCleanMenuOpen = false
 	}
 
-	// Test all 5 tabs at both default (980x640) and minimum (860x580) sizes.
+	// Test all 6 tabs at both default (980x640) and minimum (860x580) sizes.
 	for _, size := range [][2]int{{980, 640}, {860, 580}} {
-		for _, tab := range []int{0, 1, 2, 3, 4} {
+		for _, tab := range []int{0, 1, 2, 3, 4, 5} {
 			s.activeTab = tab
 			tt := ui.NewTester(s.view, size[0], size[1])
 			if !tt.HasText("VeilMem") || !tt.HasText(AppVersion) {
@@ -274,9 +275,9 @@ func TestShellViewsRenderAcrossAllTabs(t *testing.T) {
 					}
 				}
 			}
-			if dumpDir != "" && size[0] == 860 && tab == 0 {
+			if dumpDir != "" && size[0] == 860 && (tab == 0 || tab == 5) {
 				if img := tt.Image(); img != nil {
-					if f, err := os.Create(filepath.Join(dumpDir, "overview_min_860.png")); err == nil {
+					if f, err := os.Create(filepath.Join(dumpDir, tabNames[tab]+"_min_860.png")); err == nil {
 						_ = png.Encode(f, img)
 						_ = f.Close()
 					}
@@ -305,6 +306,10 @@ func TestShellViewsRenderAcrossAllTabs(t *testing.T) {
 					!tt.HasText("自动清理") || !tt.HasText("每 45 分钟自动清理") ||
 					!tt.HasText("修改的文件缓存") || !tt.HasText("系统工作集") || !tt.HasText("名单与数据") {
 					t.Fatalf("settings tab missing expected sections/controls at %v", size)
+				}
+			case 5:
+				if !tt.HasText("复制环境信息") || !tt.HasText("运行环境") || !tt.HasText("安全与设计原则") || !tt.HasText("常用启动参数") || !tt.HasText("开源组件致谢") {
+					t.Fatalf("about tab missing expected sections at %v", size)
 				}
 			}
 		}
@@ -376,13 +381,21 @@ func TestShellViewsRenderAcrossAllTabs(t *testing.T) {
 				t.Fatal("rules blacklist sub-tab missing expected content")
 			}
 		case 2:
-			if !tt.HasText("chrome.exe") || !tt.HasText("≤ 2048 MB") || !tt.HasText("选择运行进程") {
+			if !tt.HasText("chrome.exe") || !tt.HasText("≤ 2048 MB") || !tt.HasText("物理控载") || !tt.HasText("同名多进程合计限额") || !tt.HasText("选择运行进程") {
 				t.Fatal("rules memory caps sub-tab missing expected content")
+			}
+			if dumpDir != "" {
+				if img := tt.Image(); img != nil {
+					if f, err := os.Create(filepath.Join(dumpDir, "rules_caps.png")); err == nil {
+						_ = png.Encode(f, img)
+						_ = f.Close()
+					}
+				}
 			}
 			// Open Memory Cap Running Process Picker Modal
 			s.capPickerModal = true
 			capModalTT := ui.NewTester(s.view, 980, 640)
-			if !capModalTT.HasText("选择运行中进程设置内存限额") || !capModalTT.HasText("Code.exe") || !capModalTT.HasText("推荐 1408M") {
+			if !capModalTT.HasText("选择运行中进程设置内存限额") || !capModalTT.HasText("Code.exe") || !capModalTT.HasText("推荐 640M") {
 				t.Fatal("memory cap process picker modal missing expected running process or recommended cap")
 			}
 			if dumpDir != "" {

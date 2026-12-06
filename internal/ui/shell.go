@@ -1146,6 +1146,14 @@ func (s *Shell) buildTrayContextMenu() *mygo.Menu {
 		pauseMenuItem,
 		mygo.Separator(),
 		&mygo.MenuItem{
+			Label: "关于 VeilMem",
+			Icon:  menuIconFor(icoInfo),
+			Click: func(*mygo.MenuItem, *mygo.Window) {
+				s.activeTab = 5
+				s.OpenOrFocusConsole()
+			},
+		},
+		&mygo.MenuItem{
 			Label: "退出 VeilMem",
 			Icon:  menuIconFor(icoPower),
 			Click: func(*mygo.MenuItem, *mygo.Window) {
@@ -1345,8 +1353,13 @@ func (s *Shell) rebuildProcessRows() {
 		capPct := 0
 		nearCap := false
 		if capMB > 0 {
-			capPct = int((commitMB * 100.0) / float64(capMB))
-			nearCap = engine.IsNearCap(p.CommitBytes, capMB)
+			if s.cfg.MemoryCapMode == config.MemoryCapModeHardCommit {
+				capPct = int((commitMB * 100.0) / float64(capMB))
+				nearCap = engine.IsNearCap(p.CommitBytes, capMB)
+			} else {
+				capPct = int((privMB * 100.0) / float64(capMB))
+				nearCap = engine.IsNearCap(p.PrivateWSBytes, capMB)
+			}
 		}
 
 		rows = append(rows, procRowView{
@@ -1533,12 +1546,13 @@ func (s *Shell) view(c *ui.Context) {
 				}
 				s.renderNavItem(c, 1, icoLayers, "进程", dyedTag)
 				ruleBadge := ""
-				if n := len(s.cfg.WhitelistRules) + len(s.cfg.BlacklistRules); n > 0 {
+				if n := len(s.cfg.WhitelistRules) + len(s.cfg.BlacklistRules) + len(s.cfg.ProcessMemoryCapsMB); n > 0 {
 					ruleBadge = fmt.Sprintf("%d", n)
 				}
 				s.renderNavItem(c, 2, icoShield, "名单", ruleBadge)
 				s.renderNavItem(c, 3, icoFileText, "日志", "")
 				s.renderNavItem(c, 4, icoSliders, "设置", "")
+				s.renderNavItem(c, 5, icoInfo, "关于", "")
 			})
 
 			ui.Spacer(c)
@@ -1670,6 +1684,8 @@ func (s *Shell) view(c *ui.Context) {
 						pageTitle = "活动日志"
 					case 4:
 						pageTitle = "设置"
+					case 5:
+						pageTitle = "关于"
 					}
 					ui.Text(c, pageTitle).FontSize(14.5).FontWeight(600).SingleLine()
 
@@ -1719,6 +1735,8 @@ func (s *Shell) view(c *ui.Context) {
 					s.renderLogTab(c)
 				case 4:
 					s.renderSettingsTab(c)
+				case 5:
+					s.renderAboutTab(c)
 				}
 			})
 		})

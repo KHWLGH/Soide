@@ -7,14 +7,29 @@ import (
 	"math"
 	"strconv"
 	"strings"
+	"veilmem/internal/config"
 	"veilmem/internal/winapi"
 
 	"github.com/egoist/mygo/ui"
 )
 
-func safeDynamicCapMB(row procRowView) int {
-	baseMB := math.Max(row.PrivWSMB, row.CommitMB)
-	return int(math.Max(512, math.Ceil(baseMB*1.25/64.0)*64.0))
+func safeDynamicCapMB(row procRowView, capMode string) int {
+	if capMode == config.MemoryCapModeHardCommit {
+		baseMB := math.Max(row.PrivWSMB, row.CommitMB)
+		return int(math.Max(512, math.Ceil(baseMB*1.25/64.0)*64.0))
+	}
+	if row.PrivWSMB >= 256 {
+		target := math.Floor(row.PrivWSMB*0.75/64.0) * 64.0
+		if target < 128 {
+			target = 128
+		}
+		return int(target)
+	}
+	target := math.Ceil(row.PrivWSMB/64.0) * 64.0
+	if target < 128 {
+		target = 128
+	}
+	return int(target)
 }
 
 func (s *Shell) renderProcessTab(c *ui.Context) {
@@ -161,13 +176,17 @@ func (s *Shell) renderProcessTab(c *ui.Context) {
 				if strings.TrimSpace(s.customCapEdit) != "" {
 					btnText = "应用限额"
 				}
+				capTip := "物理控载模式下限制物理内存占用，超标自动压回且不闪退"
+				if s.cfg.MemoryCapMode == config.MemoryCapModeHardCommit {
+					capTip = "严格硬顶模式：超过提交上限可能导致该程序退出"
+				}
 				if iconLabelButton(c, icoLock, btnText, selRow.IsCoreProtected).
-					Tooltip("超过上限可能导致该程序闪退").
+					Tooltip(capTip).
 					Clicked() && !selRow.IsCoreProtected {
 					if strings.TrimSpace(s.customCapEdit) != "" {
 						s.applyCustomCapInput(selRow)
 					} else {
-						s.queuedRowAction = pendingRowAction{kind: rowActionSetCap, row: selRow, capMB: safeDynamicCapMB(selRow)}
+						s.queuedRowAction = pendingRowAction{kind: rowActionSetCap, row: selRow, capMB: safeDynamicCapMB(selRow, s.cfg.MemoryCapMode)}
 					}
 				}
 			}
@@ -260,10 +279,12 @@ func (s *Shell) applyCustomCapInput(selRow procRowView) {
 		s.pendingToast = "请输入 64 ~ 65536 之间的整数 MB"
 		return
 	}
-	minSafe := int(math.Ceil(selRow.CommitMB * 1.05))
-	if mb < minSafe {
-		s.pendingToast = fmt.Sprintf("上限 %d MB 低于当前提交量 (%.0f MB)", mb, selRow.CommitMB)
-		return
+	if s.cfg.MemoryCapMode == config.MemoryCapModeHardCommit {
+		minSafe := int(math.Ceil(selRow.CommitMB * 1.05))
+		if mb < minSafe {
+			s.pendingToast = fmt.Sprintf("严格硬顶上限 %d MB 低于当前提交量 (%.0f MB)", mb, selRow.CommitMB)
+			return
+		}
 	}
 	s.customCapEdit = ""
 	s.queuedRowAction = pendingRowAction{kind: rowActionSetCap, row: selRow, capMB: mb}
@@ -308,10 +329,11 @@ func (s *Shell) buildProcessCellMenu(m *ui.Menu, row, col int) {
 
 	m.Submenu("限制最大内存", func(sub *ui.Menu) {
 		savedCap := s.extGuard.PersistentCapForName(item.LowerName)
-		effectiveCap := item.CapMB
+		effectiveCap := savedCap
 		if effectiveCap == 0 {
-			effectiveCap = savedCap
+			effectiveCap = item.CapMB
 		}
+		isHardCommit := s.cfg.MemoryCapMode == config.MemoryCapModeHardCommit
 		minSafeCapMB := int(math.Ceil(item.CommitMB * 1.05))
 
 		if sub.Item("不限制").
@@ -323,14 +345,14 @@ func (s *Shell) buildProcessCellMenu(m *ui.Menu, row, col int) {
 		}
 		sub.Separator()
 
-		presets := []int{512, 1024, 1536, 2048, 4096, 8192}
+		presets := []int{128, 256, 512, 1024, 1536, 2048, 4096, 8192}
 		for _, mb := range presets {
 			capVal := mb
 			label := fmt.Sprintf("%d MB", capVal)
 			if capVal >= 1024 && capVal%1024 == 0 {
 				label = fmt.Sprintf("%d GB", capVal/1024)
 			}
-			belowCommit := capVal < minSafeCapMB
+			belowCommit := isHardCommit && capVal < minSafeCapMB
 			if belowCommit {
 				label = fmt.Sprintf("%s（低于当前 %.0f MB）", label, item.CommitMB)
 			}
@@ -344,8 +366,12 @@ func (s *Shell) buildProcessCellMenu(m *ui.Menu, row, col int) {
 			}
 		}
 
-		dynCap := safeDynamicCapMB(item)
-		if sub.Item(fmt.Sprintf("当前 125%% (%d MB)", dynCap)).
+		dynCap := safeDynamicCapMB(item, s.cfg.MemoryCapMode)
+		dynLabel := fmt.Sprintf("推荐物理控载 (%d MB)", dynCap)
+		if isHardCommit {
+			dynLabel = fmt.Sprintf("当前 125%% (%d MB)", dynCap)
+		}
+		if sub.Item(dynLabel).
 			Disabled(item.IsCoreProtected).
 			Chosen() {
 			s.selectedProc = row
@@ -445,18 +471,23 @@ func (s *Shell) executeRowAction(act pendingRowAction) {
 		}
 
 	case rowActionSetCap:
-		if err := s.extGuard.ApplyProcessMemoryCap(row.Key, row.LowerName, act.capMB); err != nil {
-			s.pendingToast = fmt.Sprintf("设置内存限额失败: %v", err)
-			return
-		}
 		if s.cfg.ProcessMemoryCapsMB == nil {
 			s.cfg.ProcessMemoryCapsMB = make(map[string]int)
 		}
 		s.cfg.ProcessMemoryCapsMB[row.LowerName] = act.capMB
-		if s.saveConfigOrToast() {
-			s.pendingToast = fmt.Sprintf("已限制 %s 最大内存为 %d MB", row.Name, act.capMB)
-		}
+		s.cfg.Normalize()
+		savedOK := s.saveConfigOrToast()
 		s.gov.ApplyPolicy(s.cfg)
+		st := s.extGuard.RuleStatus(row.LowerName)
+		if savedOK {
+			if st.ActiveCount > 0 {
+				s.pendingToast = fmt.Sprintf("已对 %s（%d 个实例）启用 %d MB 内存限额", row.Name, st.ActiveCount, act.capMB)
+			} else if st.FailedCount > 0 {
+				s.pendingToast = fmt.Sprintf("已保存 %s 限额，但当前实例受保护：%s", row.Name, st.LastError)
+			} else {
+				s.pendingToast = fmt.Sprintf("已限制 %s 最大内存为 %d MB", row.Name, act.capMB)
+			}
+		}
 		s.rebuildProcessRows()
 
 	case rowActionLiftCap:

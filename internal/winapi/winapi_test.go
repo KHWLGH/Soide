@@ -124,3 +124,43 @@ func TestTrayMiddleClickHookSubclass(t *testing.T) {
 		t.Fatalf("hits after uninstall = %d, want 1", hits)
 	}
 }
+
+func TestWorkingSetQuotaHardCapAndRestore(t *testing.T) {
+	hSelf, _, _ := procGetCurrentProcess.Call()
+	if hSelf == 0 {
+		t.Fatal("GetCurrentProcess returned 0")
+	}
+	origMin, origMax, origFlags, err := GetProcessWorkingSetQuota(hSelf)
+	if err != nil {
+		t.Fatalf("GetProcessWorkingSetQuota failed: %v", err)
+	}
+	defer func() {
+		_ = RestoreProcessWorkingSetQuota(hSelf, origMin, origMax, origFlags)
+	}()
+
+	const targetMax = uintptr(256) << 20 // 256 MB hard working set cap on self
+	if err := HardCapProcessWorkingSet(hSelf, targetMax); err != nil {
+		t.Fatalf("HardCapProcessWorkingSet failed: %v", err)
+	}
+	_, newMax, newFlags, err := GetProcessWorkingSetQuota(hSelf)
+	if err != nil {
+		t.Fatalf("GetProcessWorkingSetQuota after cap failed: %v", err)
+	}
+	if newMax != targetMax {
+		t.Fatalf("newMax = %d, want %d", newMax, targetMax)
+	}
+	if newFlags&QuotaLimitsHardWSMaxEnable == 0 {
+		t.Fatalf("expected QUOTA_LIMITS_HARDWS_MAX_ENABLE set, flags=0x%X", newFlags)
+	}
+
+	if err := RestoreProcessWorkingSetQuota(hSelf, origMin, origMax, origFlags); err != nil {
+		t.Fatalf("RestoreProcessWorkingSetQuota failed: %v", err)
+	}
+	_, _, restoredFlags, err := GetProcessWorkingSetQuota(hSelf)
+	if err != nil {
+		t.Fatalf("GetProcessWorkingSetQuota after restore failed: %v", err)
+	}
+	if origFlags&QuotaLimitsHardWSMaxEnable == 0 && restoredFlags&QuotaLimitsHardWSMaxEnable != 0 {
+		t.Fatalf("expected HARDWS_MAX_ENABLE cleared on restore, flags=0x%X", restoredFlags)
+	}
+}

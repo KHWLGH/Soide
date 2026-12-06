@@ -24,9 +24,23 @@ type runningProcCount struct {
 	IsCoreProtected bool
 }
 
-func recommendedCapForRunning(p runningProcCount) int {
-	base := math.Max(p.WSMB, p.MaxCommitMB)
-	return int(math.Max(512, math.Ceil(base*1.25/64.0)*64.0))
+func recommendedCapForRunning(p runningProcCount, capMode string) int {
+	if capMode == config.MemoryCapModeHardCommit {
+		base := math.Max(p.WSMB, p.MaxCommitMB)
+		return int(math.Max(512, math.Ceil(base*1.25/64.0)*64.0))
+	}
+	if p.WSMB >= 256 {
+		target := math.Floor(p.WSMB*0.75/64.0) * 64.0
+		if target < 128 {
+			target = 128
+		}
+		return int(target)
+	}
+	target := math.Ceil(p.WSMB/64.0) * 64.0
+	if target < 128 {
+		target = 128
+	}
+	return int(target)
 }
 
 func (s *Shell) refreshRuleMatchCache() {
@@ -66,6 +80,20 @@ func (s *Shell) refreshRuleMatchCache() {
 		return list[i].LowerName < list[j].LowerName
 	})
 	s.runningProcSummary = list
+}
+
+func (s *Shell) matchRunningWSMB(pattern string) float64 {
+	pat := strings.ToLower(strings.TrimSpace(pattern))
+	if pat == "" {
+		return 0
+	}
+	var total float64
+	for _, item := range s.runningProcSummary {
+		if config.MatchProcessPattern(pat, item.LowerName) {
+			total += item.WSMB
+		}
+	}
+	return total
 }
 
 func (s *Shell) matchRunningCount(pattern string) (pidCount int, sampleNames []string) {
@@ -608,14 +636,53 @@ func (s *Shell) renderMemoryCapsRulePane(c *ui.Context) {
 	dirty := false
 	toastMsg := ""
 
-	// Quick Add Memory Cap Rule Card with Direct Process Picker Modal + Preset MB Dropdown
+	isHardCommit := s.cfg.MemoryCapMode == config.MemoryCapModeHardCommit
+
+	// Strategy + Quick Add Memory Cap Rule Card
 	ui.Column(c).Shrink(0).Padding(11, 14).Gap(8).Radius(10).Background(cardBg(t)).Border(1, t.Border).Children(func() {
+		// Strategy Row: Physical Working Set vs Strict Hard Commit + Multi-Process Aggregation
+		ui.Row(c).AlignItems(ui.Center).Gap(10).Children(func() {
+			ui.Text(c, "限额模式").FontSize(12).TextColor(t.TextMuted).SingleLine()
+			modeIdx := 0
+			if isHardCommit {
+				modeIdx = 1
+			}
+			prevMode := modeIdx
+			ui.Segmented(c, &modeIdx, "物理控载", "严格硬顶")
+			if modeIdx != prevMode {
+				if modeIdx == 1 {
+					s.cfg.MemoryCapMode = config.MemoryCapModeHardCommit
+					toastMsg = "已切换为严格硬顶模式（物理工作集 + 虚拟提交双限制）"
+				} else {
+					s.cfg.MemoryCapMode = config.MemoryCapModeWorkingSet
+					toastMsg = "已切换为物理控载模式（压低物理内存，不导致程序闪退）"
+				}
+				isHardCommit = modeIdx == 1
+				dirty = true
+			}
+
+			ui.Spacer(c)
+
+			ui.Text(c, "同名多进程合计限额").FontSize(12).TextColor(t.TextMuted).SingleLine().
+				Tooltip("开启后，浏览器或 VS Code 等多进程软件将按总物理内存合计控制")
+			if ui.Switch(c, &s.cfg.MemoryCapAggregateMultiProc).Label("同名多进程合计限额").Changed() {
+				dirty = true
+				if s.cfg.MemoryCapAggregateMultiProc {
+					toastMsg = "已开启同名多进程合计限额"
+				} else {
+					toastMsg = "已切换为按单个进程实例分别限额"
+				}
+			}
+		})
+
+		ui.Divider(c)
+
 		ui.Row(c).AlignItems(ui.Center).Gap(8).Children(func() {
-			nameSub := ui.TextInput(c, &s.capRuleNameInput).Placeholder("输入进程名，或点右侧选择进程").Grow(1).MinWidth(150).Submitted()
-			mbSub := ui.TextInput(c, &s.capRuleMBInput).Placeholder("上限 MB").Width(96).Submitted()
+			nameSub := ui.TextInput(c, &s.capRuleNameInput).Placeholder("输入进程名（支持 * 通配符），或点下方选择进程").Grow(1).MinWidth(150).Submitted()
+			mbSub := ui.TextInput(c, &s.capRuleMBInput).Placeholder("上限 MB").Width(92).Submitted()
 
 			ui.PopoverMenuButton(c, "常用容量", func(m *ui.Menu) {
-				for _, mb := range []int{512, 1024, 1536, 2048, 4096, 8192} {
+				for _, mb := range []int{128, 256, 512, 1024, 1536, 2048, 4096, 8192} {
 					v := mb
 					lbl := fmt.Sprintf("%d MB", v)
 					if v >= 1024 && v%1024 == 0 {
@@ -645,14 +712,21 @@ func (s *Shell) renderMemoryCapsRulePane(c *ui.Context) {
 					s.capRuleNameInput = ""
 					s.capRuleMBInput = ""
 					dirty = true
-					toastMsg = fmt.Sprintf("已为 %s 设置 %d MB 持久化提交上限", name, mb)
+					if isHardCommit {
+						toastMsg = fmt.Sprintf("已为 %s 设置 %d MB 严格内存上限", name, mb)
+					} else {
+						toastMsg = fmt.Sprintf("已为 %s 启用 %d MB 物理内存控载", name, mb)
+					}
 				}
 			}
 		})
 
+		modeHint := "限制程序物理内存（工作集）占用，超标时立刻自动压回限额以内，程序稳定不闪退"
+		if isHardCommit {
+			modeHint = "同时施加物理内存上限与虚拟提交硬顶，严防内存泄漏（超限可能导致目标程序退出）"
+		}
 		ui.Row(c).AlignItems(ui.Center).Gap(8).Children(func() {
-			ui.Text(c, "限制单进程最大已提交内存，接近上限 88% 时自动温和回收；超过硬上限可能导致该程序退出").
-				FontSize(11.5).TextColor(t.TextMuted).Grow(1).Shrink(1).SingleLine()
+			ui.Text(c, modeHint).FontSize(11.5).TextColor(t.TextMuted).Grow(1).Shrink(1).SingleLine()
 
 			if iconLabelButton(c, icoLayers, "选择运行进程", false).Padding(4, 10).Clicked() {
 				s.refreshRuleMatchCache()
@@ -660,13 +734,23 @@ func (s *Shell) renderMemoryCapsRulePane(c *ui.Context) {
 				s.capPickerModal = true
 			}
 			if iconLabelButton(c, icoSparkles, "预设中心", false).Padding(4, 10).
-				Tooltip("打开预设中心，一键为常见内存大户设置安全上限").Clicked() {
+				Tooltip("打开预设中心，一键为常见内存大户设置内存限额").Clicked() {
 				s.openPresetCenter(2)
 			}
 		})
 	})
 
-	savedCaps := s.extGuard.ListSavedCapRules()
+	// Build sorted saved cap list directly from s.cfg so edits appear instantaneously.
+	savedCaps := make([]engine.SavedCapRule, 0, len(s.cfg.ProcessMemoryCapsMB))
+	for name, mb := range s.cfg.ProcessMemoryCapsMB {
+		if mb >= 64 {
+			savedCaps = append(savedCaps, engine.SavedCapRule{ProcName: name, CapMB: mb})
+		}
+	}
+	sort.Slice(savedCaps, func(i, j int) bool {
+		return savedCaps[i].ProcName < savedCaps[j].ProcName
+	})
+
 	q := strings.ToLower(strings.TrimSpace(s.ruleSearch))
 	var removeName string
 
@@ -674,8 +758,8 @@ func (s *Shell) renderMemoryCapsRulePane(c *ui.Context) {
 		if len(savedCaps) == 0 {
 			ui.Column(c).Grow(1).FillWidth().Center().Gap(8).Padding(24).Children(func() {
 				ui.Icon(c, icoLock).Size(28, 28).TextColor(t.TextMuted.Alpha(0.6))
-				ui.Text(c, "暂未配置进程内存硬上限").FontSize(13.5).FontWeight(600)
-				ui.Text(c, "可点击上方「选择运行进程」直接挑选并应用推荐上限，或在「进程」页右键设置").FontSize(12).TextColor(t.TextMuted)
+				ui.Text(c, "暂未配置进程内存限额").FontSize(13.5).FontWeight(600)
+				ui.Text(c, "点击上方「选择运行进程」挑选软件即可立即控载物理内存，也可在「进程」页右键设置").FontSize(12).TextColor(t.TextMuted)
 			})
 		} else {
 			ui.Scroll(c).Grow(1).MinHeight(0).FillWidth().Children(func() {
@@ -691,19 +775,56 @@ func (s *Shell) renderMemoryCapsRulePane(c *ui.Context) {
 						first = false
 						rName := rule.ProcName
 						rMB := rule.CapMB
-						hits, _ := s.matchRunningCount(rName)
+						st := s.extGuard.RuleStatus(rName)
+						hits := st.MatchedCount
+						liveWSMB := st.TotalWSMB
+						if hits == 0 {
+							hits, _ = s.matchRunningCount(rName)
+							if liveWSMB <= 0 {
+								liveWSMB = s.matchRunningWSMB(rName)
+							}
+						}
 
 						ui.Row(c).Padding(9, 14).AlignItems(ui.Center).Gap(10).Children(func() {
 							ui.Icon(c, icoLock).Size(14, 14).TextColor(t.Warning)
-							ui.Text(c, rName).FontSize(12.5).FontWeight(600).Grow(1).SingleLine()
-							if hits > 0 {
-								statusPill(c, icoCheck, fmt.Sprintf("已监管 %d 个实例", hits), t.Success)
+							ui.Column(c).Grow(1).MinWidth(0).Gap(2).Children(func() {
+								ui.Row(c).AlignItems(ui.Center).Gap(6).Children(func() {
+									ui.Text(c, rName).FontSize(12.5).FontWeight(600).SingleLine()
+									if config.IsWildcardPattern(rName) {
+										statusPill(c, nil, "通配符", t.Accent)
+									}
+								})
+								if hits > 0 {
+									usageCol := t.TextMuted
+									if liveWSMB > float64(rMB)*1.05 {
+										usageCol = t.Warning
+									}
+									subText := fmt.Sprintf("当前占用 %.0f MB（共 %d 个实例）", liveWSMB, hits)
+									if st.TrimCount > 0 {
+										subText = fmt.Sprintf("当前占用 %.0f MB（共 %d 个实例，已超标压回 %d 次）", liveWSMB, hits, st.TrimCount)
+									}
+									ui.Text(c, subText).FontSize(11).TextColor(usageCol).SingleLine()
+								}
+							})
+
+							if st.ActiveCount > 0 && st.FailedCount == 0 {
+								statusPill(c, icoCheck, fmt.Sprintf("已控载 %d 实例", st.ActiveCount), t.Success)
+							} else if st.ActiveCount > 0 && st.FailedCount > 0 {
+								ui.Box(c).Tooltip(st.LastError).Children(func() {
+									statusPill(c, icoAlert, fmt.Sprintf("控载 %d/%d", st.ActiveCount, st.ActiveCount+st.FailedCount), t.Warning)
+								})
+							} else if st.FailedCount > 0 {
+								ui.Box(c).Tooltip(st.LastError).Children(func() {
+									statusPill(c, icoAlert, "权限受限", t.Danger)
+								})
+							} else if hits > 0 {
+								statusPill(c, icoClock, fmt.Sprintf("匹配 %d 实例", hits), t.TextMuted)
 							} else {
 								ui.Text(c, "等待进程启动").FontSize(11.5).TextColor(t.TextMuted).SingleLine()
 							}
 
 							ui.PopoverMenuButton(c, fmt.Sprintf("≤ %d MB", rMB), func(m *ui.Menu) {
-								for _, mb := range []int{512, 1024, 1536, 2048, 4096, 8192} {
+								for _, mb := range []int{128, 256, 512, 1024, 1536, 2048, 4096, 8192} {
 									v := mb
 									lbl := fmt.Sprintf("%d MB", v)
 									if v >= 1024 && v%1024 == 0 {
@@ -715,7 +836,7 @@ func (s *Shell) renderMemoryCapsRulePane(c *ui.Context) {
 										}
 										s.cfg.ProcessMemoryCapsMB[rName] = v
 										dirty = true
-										toastMsg = fmt.Sprintf("已将 %s 上限调整为 %d MB", rName, v)
+										toastMsg = fmt.Sprintf("已将 %s 限额调整为 %d MB", rName, v)
 									}
 								}
 							}, ui.PopoverMenuButtonOptions{
@@ -733,7 +854,7 @@ func (s *Shell) renderMemoryCapsRulePane(c *ui.Context) {
 		}
 	})
 
-	// Floating Modal Dialog: Pick Running Process for Memory Cap (with auto-calculated safe cap!)
+	// Floating Modal Dialog: Pick Running Process for Memory Cap
 	ui.Modal(c, &s.capPickerModal, func() {
 		ui.Column(c).Width(560).Padding(16, 18).Gap(10).Children(func() {
 			ui.Row(c).AlignItems(ui.Center).Gap(8).Children(func() {
@@ -748,7 +869,7 @@ func (s *Shell) renderMemoryCapsRulePane(c *ui.Context) {
 			ui.SearchField(c, &s.capPickerQuery).Placeholder("输入进程名筛选（已自动排除系统核心进程）...").Label("筛选限额进程").FillWidth()
 
 			pq := strings.ToLower(strings.TrimSpace(s.capPickerQuery))
-			// Sort copy by highest single-instance commit descending so memory hogs appear at top.
+			// Sort copy by total physical working set descending so actual RAM hogs appear at top.
 			candidates := make([]runningProcCount, 0, len(s.runningProcSummary))
 			for _, proc := range s.runningProcSummary {
 				if proc.IsCoreProtected {
@@ -760,10 +881,10 @@ func (s *Shell) renderMemoryCapsRulePane(c *ui.Context) {
 				candidates = append(candidates, proc)
 			}
 			sort.Slice(candidates, func(i, j int) bool {
-				if candidates[i].MaxCommitMB != candidates[j].MaxCommitMB {
-					return candidates[i].MaxCommitMB > candidates[j].MaxCommitMB
+				if candidates[i].WSMB != candidates[j].WSMB {
+					return candidates[i].WSMB > candidates[j].WSMB
 				}
-				return candidates[i].WSMB > candidates[j].WSMB
+				return candidates[i].MaxCommitMB > candidates[j].MaxCommitMB
 			})
 
 			ui.Column(c).Height(320).FillWidth().Radius(8).Border(1, t.Border).Background(subtleSurfaceBg(t)).Children(func() {
@@ -774,28 +895,32 @@ func (s *Shell) renderMemoryCapsRulePane(c *ui.Context) {
 								ui.Divider(c)
 							}
 							p := proc
-							recMB := recommendedCapForRunning(p)
+							recMB := recommendedCapForRunning(p, s.cfg.MemoryCapMode)
 							existingCap := s.cfg.ProcessMemoryCapsMB[p.LowerName]
 
 							ui.Row(c).Padding(8, 12).AlignItems(ui.Center).Gap(8).Children(func() {
 								ui.Icon(c, icoCpu).Size(14, 14).TextColor(t.TextMuted)
 								ui.Column(c).Grow(1).MinWidth(0).Gap(1).Children(func() {
 									ui.Text(c, p.Name).FontSize(12.5).FontWeight(500).SingleLine()
-									ui.Text(c, fmt.Sprintf("%d 个实例，物理内存 %.0f MB，峰值已提交 %.0f MB", p.Count, p.WSMB, p.MaxCommitMB)).
+									ui.Text(c, fmt.Sprintf("%d 个实例，总物理内存 %.0f MB，峰值提交 %.0f MB", p.Count, p.WSMB, p.MaxCommitMB)).
 										FontSize(11).TextColor(t.TextMuted).SingleLine()
 								})
 
 								if existingCap > 0 {
 									statusPill(c, icoLock, fmt.Sprintf("已设 %dM", existingCap), t.Warning)
 								} else {
+									recTip := "设为推荐物理控载限额，超标部分将立即压回"
+									if isHardCommit {
+										recTip = "按当前峰值提交的 125% 设置防泄漏硬上限"
+									}
 									if iconLabelButton(c, icoLock, fmt.Sprintf("推荐 %dM", recMB), false).
-										Padding(4, 9).Tooltip("按当前峰值 125% 自动设置安全提交上限").Clicked() {
+										Padding(4, 9).Tooltip(recTip).Clicked() {
 										if s.cfg.ProcessMemoryCapsMB == nil {
 											s.cfg.ProcessMemoryCapsMB = make(map[string]int)
 										}
 										s.cfg.ProcessMemoryCapsMB[p.LowerName] = recMB
 										dirty = true
-										toastMsg = fmt.Sprintf("已限制 %s 最大提交内存为 %d MB", p.Name, recMB)
+										toastMsg = fmt.Sprintf("已对 %s 启用 %d MB 内存限额", p.Name, recMB)
 									}
 								}
 
@@ -816,8 +941,12 @@ func (s *Shell) renderMemoryCapsRulePane(c *ui.Context) {
 				})
 			})
 
+			pickerFoot := "物理控载模式下推荐值约为当前物理占用的 75%，如需指定数值可点「自定义」"
+			if isHardCommit {
+				pickerFoot = "严格硬顶模式下推荐值为当前峰值提交的 125%，如需指定数值可点「自定义」"
+			}
 			ui.Row(c).AlignItems(ui.Center).Children(func() {
-				ui.Text(c, "推荐上限为当前峰值提交的 125%，如需其他数值可点「自定义」").FontSize(11.5).TextColor(t.TextMuted)
+				ui.Text(c, pickerFoot).FontSize(11.5).TextColor(t.TextMuted)
 				ui.Spacer(c)
 				if primaryIconButton(c, icoCheck, "完成", false).Padding(5, 14).Clicked() {
 					s.capPickerModal = false
@@ -830,7 +959,7 @@ func (s *Shell) renderMemoryCapsRulePane(c *ui.Context) {
 		s.extGuard.LiftCapsByName(removeName)
 		delete(s.cfg.ProcessMemoryCapsMB, removeName)
 		dirty = true
-		toastMsg = fmt.Sprintf("已移除 %s 的内存限额", removeName)
+		toastMsg = fmt.Sprintf("已移除 %s 的内存限额并恢复原工作集配额", removeName)
 	}
 
 	if dirty {
@@ -842,6 +971,8 @@ func (s *Shell) renderMemoryCapsRulePane(c *ui.Context) {
 			c.Toast(toastMsg)
 		}
 		s.gov.ApplyPolicy(s.cfg)
+		s.refreshRuleMatchCache()
+		s.cappedCount = s.extGuard.ActiveCapCount()
 	} else if toastMsg != "" {
 		c.Toast(toastMsg)
 	}

@@ -29,6 +29,7 @@ var (
 	procSetPriorityClass           = modKernel32.NewProc("SetPriorityClass")
 	procSetProcessInformation      = modKernel32.NewProc("SetProcessInformation")
 	procGetProcessInformation      = modKernel32.NewProc("GetProcessInformation")
+	procGetProcessWorkingSetSizeEx = modKernel32.NewProc("GetProcessWorkingSetSizeEx")
 	procSetProcessWorkingSetSizeEx = modKernel32.NewProc("SetProcessWorkingSetSizeEx")
 	procK32EmptyWorkingSet         = modKernel32.NewProc("K32EmptyWorkingSet")
 	procGlobalMemoryStatusEx       = modKernel32.NewProc("GlobalMemoryStatusEx")
@@ -90,6 +91,7 @@ const (
 	ProcessSetInformation          uint32 = 0x0200
 	ProcessQueryLimitedInformation uint32 = 0x1000
 	LeastPrivProcessAccess         uint32 = ProcessSetQuota | ProcessSetInformation | ProcessQueryLimitedInformation
+	QuotaOnlyProcessAccess         uint32 = ProcessSetQuota | ProcessQueryLimitedInformation
 
 	// Win32 CPU scheduling priority classes
 	NormalPriorityClass      uint32 = 0x00000020
@@ -116,10 +118,13 @@ const (
 	ProcessPowerThrottlingIgnoreTimerResolution uint32 = 0x4
 	EcoQoSAndTimerMask                          uint32 = ProcessPowerThrottlingExecutionSpeed | ProcessPowerThrottlingIgnoreTimerResolution
 
-	// SetProcessWorkingSetSizeEx soft-quota flags
+	// SetProcessWorkingSetSizeEx hard/soft quota flags
+	QuotaLimitsHardWSMinEnable  uint32 = 0x00000001
 	QuotaLimitsHardWSMinDisable uint32 = 0x00000002
+	QuotaLimitsHardWSMaxEnable  uint32 = 0x00000004
 	QuotaLimitsHardWSMaxDisable uint32 = 0x00000008
 	SoftWorkingSetFlags         uint32 = QuotaLimitsHardWSMinDisable | QuotaLimitsHardWSMaxDisable
+	HardMaxWorkingSetFlags      uint32 = QuotaLimitsHardWSMinDisable | QuotaLimitsHardWSMaxEnable
 
 	// LowMemoryResourceNotification & wait constants
 	LowMemoryResourceNotification uint32 = 0
@@ -639,6 +644,20 @@ func OpenVerifiedProcess(pid uint32, expectedCreateTime int64) (uintptr, error) 
 	return h, nil
 }
 
+// OpenVerifiedQuotaProcess requests only PROCESS_SET_QUOTA | PROCESS_QUERY_LIMITED_INFORMATION
+// so working-set caps succeed on more sandboxed/restricted processes than full-control masks.
+func OpenVerifiedQuotaProcess(pid uint32, expectedCreateTime int64) (uintptr, error) {
+	h, _, err := procOpenProcess.Call(uintptr(QuotaOnlyProcessAccess), 0, uintptr(pid))
+	if h == 0 {
+		return 0, err
+	}
+	if !VerifyProcessCreateTime(h, expectedCreateTime) {
+		CloseHandle(h)
+		return 0, fmt.Errorf("PID %d reused or exited", pid)
+	}
+	return h, nil
+}
+
 func CloseHandle(h uintptr) {
 	if h != 0 {
 		_, _, _ = procCloseHandle.Call(h)
@@ -739,6 +758,74 @@ func SoftTrimProcessWorkingSet(hProcess uintptr, targetMaxBytes uintptr) error {
 		minFloor,
 		targetMaxBytes,
 		uintptr(SoftWorkingSetFlags),
+	)
+	if r1 == 0 {
+		return err
+	}
+	return nil
+}
+
+func GetProcessWorkingSetQuota(hProcess uintptr) (minBytes, maxBytes uintptr, flags uint32, err error) {
+	r1, _, callErr := procGetProcessWorkingSetSizeEx.Call(
+		hProcess,
+		uintptr(unsafe.Pointer(&minBytes)),
+		uintptr(unsafe.Pointer(&maxBytes)),
+		uintptr(unsafe.Pointer(&flags)),
+	)
+	if r1 == 0 {
+		return 0, 0, 0, callErr
+	}
+	return minBytes, maxBytes, flags, nil
+}
+
+// HardCapProcessWorkingSet configures a kernel-enforced physical RAM (Working Set) ceiling
+// using QUOTA_LIMITS_HARDWS_MAX_ENABLE. Excess pages are moved to Standby/Pagefile rather than
+// failing virtual allocations, so target applications stay stable without OOM crashes.
+func HardCapProcessWorkingSet(hProcess uintptr, maxBytes uintptr) error {
+	const (
+		minFloor  = 1024 * 1024
+		minMaxCap = 4 * 1024 * 1024
+	)
+	if maxBytes < minMaxCap {
+		maxBytes = minMaxCap
+	}
+	minBytes := uintptr(minFloor)
+	if minBytes > maxBytes/4 {
+		minBytes = maxBytes / 4
+	}
+	r1, _, err := procSetProcessWorkingSetSizeEx.Call(
+		hProcess,
+		minBytes,
+		maxBytes,
+		uintptr(HardMaxWorkingSetFlags),
+	)
+	if r1 == 0 {
+		return err
+	}
+	return nil
+}
+
+// RestoreProcessWorkingSetQuota removes any VeilMem-installed hard working-set ceiling and
+// restores the process's original working-set quota bounds.
+func RestoreProcessWorkingSetQuota(hProcess uintptr, origMin, origMax uintptr, origFlags uint32) error {
+	if origMin < 200*1024 {
+		origMin = 200 * 1024
+	}
+	if origMax < origMin+1024*1024 {
+		origMax = origMin + 1024*1024
+	}
+	flags := origFlags
+	if flags&QuotaLimitsHardWSMaxEnable == 0 {
+		flags |= QuotaLimitsHardWSMaxDisable
+	}
+	if flags&QuotaLimitsHardWSMinEnable == 0 {
+		flags |= QuotaLimitsHardWSMinDisable
+	}
+	r1, _, err := procSetProcessWorkingSetSizeEx.Call(
+		hProcess,
+		origMin,
+		origMax,
+		uintptr(flags),
 	)
 	if r1 == 0 {
 		return err

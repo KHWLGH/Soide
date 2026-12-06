@@ -32,6 +32,8 @@ func TestConfigNormalizeAndSaveRoundtrip(t *testing.T) {
 			"bad.exe":      32, // below 64 MB -> dropped
 			"":             512,
 		},
+		MemoryCapMode:               "bogus_mode",
+		MemoryCapAggregateMultiProc: true,
 	}
 
 	tmp := filepath.Join(t.TempDir(), "sub", "config.json")
@@ -101,6 +103,12 @@ func TestConfigNormalizeAndSaveRoundtrip(t *testing.T) {
 	wantCaps := map[string]int{"chrome.exe": 2048}
 	if !reflect.DeepEqual(loaded.ProcessMemoryCapsMB, wantCaps) {
 		t.Fatalf("ProcessMemoryCapsMB = %v, want %v", loaded.ProcessMemoryCapsMB, wantCaps)
+	}
+	if loaded.MemoryCapMode != MemoryCapModeWorkingSet {
+		t.Fatalf("MemoryCapMode = %q, want %q", loaded.MemoryCapMode, MemoryCapModeWorkingSet)
+	}
+	if !loaded.MemoryCapAggregateMultiProc {
+		t.Fatal("expected MemoryCapAggregateMultiProc == true to persist")
 	}
 }
 

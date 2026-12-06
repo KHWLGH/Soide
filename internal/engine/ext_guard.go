@@ -8,6 +8,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"math"
 	"os/exec"
 	"sort"
 	"strings"
@@ -15,22 +16,42 @@ import (
 	"syscall"
 	"time"
 	"unicode/utf16"
+	"veilmem/internal/config"
 	"veilmem/internal/winapi"
 )
 
 const (
-	createNoWindowFlag  uint32        = 0x08000000
-	softReliefWaterPct                = 0.88 // High-watermark warning & physical WS trim threshold
-	assignRetryCooldown time.Duration = 5 * time.Minute
+	createNoWindowFlag   uint32        = 0x08000000
+	softReliefWaterPct                 = 0.88 // Commit high-watermark warning & WS trim threshold
+	assignRetryCooldown  time.Duration = 2 * time.Minute
+	activeTrimCooldown   time.Duration = 12 * time.Second
+	minMultiProcFloorMB                = 24
+	absMinPerPIDFloorMB                = 8
 )
 
 var ErrWSLNotRunning = errors.New("WSL2 当前未运行")
 
-type activeJobCap struct {
-	jobHandle      uintptr
-	capMB          int
+type activeCapEntry struct {
+	rulePattern    string
+	ruleCapMB      int
+	effectivePIDMB int
+	mode           string
 	procName       string
-	lastSoftRelief time.Time
+
+	wsCapped    bool
+	origWSMin   uintptr
+	origWSMax   uintptr
+	origWSFlags uint32
+
+	jobHandle uintptr
+	jobCapMB  int
+
+	lastTrim time.Time
+}
+
+type failedCapEntry struct {
+	until  time.Time
+	reason string
 }
 
 type SavedCapRule struct {
@@ -38,19 +59,53 @@ type SavedCapRule struct {
 	CapMB    int
 }
 
+// RuleCapStatus holds truthful live enforcement telemetry for a single saved memory cap rule.
+type RuleCapStatus struct {
+	Pattern        string
+	CapMB          int
+	MatchedCount   int
+	ActiveCount    int
+	FailedCount    int
+	LastError      string
+	TotalWSMB      float64
+	TotalCommitMB  float64
+	MaxPIDWSMB     float64
+	MaxPIDCommitMB float64
+	TrimCount      int
+	LastTrimAt     time.Time
+}
+
+// CapEnforcementSummary summarizes what a single EnforcePersistentCaps pass performed.
+type CapEnforcementSummary struct {
+	NewlyCapped  int
+	Trimmed      int
+	Failed       int
+	TrimmedNames []string
+}
+
 type ExtGuard struct {
-	mu            sync.Mutex
-	activeCaps    map[ProcKey]activeJobCap
-	failedAssign  map[ProcKey]time.Time
-	persistentMB  map[string]int
-	lastWSLRelief time.Time
+	mu             sync.Mutex
+	activeCaps     map[ProcKey]activeCapEntry
+	failedAssign   map[ProcKey]failedCapEntry
+	persistentMB   map[string]int
+	capMode        string
+	aggregateMulti bool
+	ruleStatuses   map[string]RuleCapStatus
+	ruleTrimTotals map[string]int
+	ruleLastTrim   map[string]time.Time
+	lastWSLRelief  time.Time
 }
 
 func NewExtGuard(initialRules map[string]int) *ExtGuard {
 	g := &ExtGuard{
-		activeCaps:   make(map[ProcKey]activeJobCap, 16),
-		failedAssign: make(map[ProcKey]time.Time, 16),
-		persistentMB: make(map[string]int, len(initialRules)),
+		activeCaps:     make(map[ProcKey]activeCapEntry, 16),
+		failedAssign:   make(map[ProcKey]failedCapEntry, 16),
+		persistentMB:   make(map[string]int, len(initialRules)),
+		capMode:        config.MemoryCapModeWorkingSet,
+		aggregateMulti: true,
+		ruleStatuses:   make(map[string]RuleCapStatus, len(initialRules)),
+		ruleTrimTotals: make(map[string]int, len(initialRules)),
+		ruleLastTrim:   make(map[string]time.Time, len(initialRules)),
 	}
 	g.SetPersistentCapRules(initialRules)
 	return g
@@ -63,32 +118,81 @@ func (g *ExtGuard) HasCapRules() bool {
 	return has
 }
 
-// IsNearCap reports whether commitBytes has reached the 88% high-watermark of capMB.
-func IsNearCap(commitBytes int64, capMB int) bool {
-	if capMB <= 0 || commitBytes <= 0 {
+// IsNearCap reports whether usedBytes has reached the 88% high-watermark of capMB.
+func IsNearCap(usedBytes int64, capMB int) bool {
+	if capMB <= 0 || usedBytes <= 0 {
 		return false
 	}
-	return float64(commitBytes) >= float64(capMB)*1024*1024*softReliefWaterPct
+	return float64(usedBytes) >= float64(capMB)*1024*1024*softReliefWaterPct
 }
 
-func (g *ExtGuard) SetPersistentCapRules(rules map[string]int) {
-	g.mu.Lock()
+// SetPolicy synchronizes saved memory cap rules together with enforcement mode and multi-process strategy.
+func (g *ExtGuard) SetPolicy(rules map[string]int, mode string, aggregateMultiProc bool) {
+	if !config.IsValidMemoryCapMode(mode) {
+		mode = config.MemoryCapModeWorkingSet
+	}
 	next := make(map[string]int, len(rules))
 	for k, mb := range rules {
 		name := strings.ToLower(strings.TrimSpace(k))
 		if name != "" && mb >= 64 {
+			if mb > 65536 {
+				mb = 65536
+			}
 			next[name] = mb
 		}
 	}
+
+	g.mu.Lock()
 	g.persistentMB = next
+	g.capMode = mode
+	g.aggregateMulti = aggregateMultiProc
+	for pat := range g.ruleStatuses {
+		if _, exists := next[pat]; !exists {
+			delete(g.ruleStatuses, pat)
+			delete(g.ruleTrimTotals, pat)
+			delete(g.ruleLastTrim, pat)
+		}
+	}
+	// Clear retry backoffs when policy changes so newly edited rules apply immediately.
+	clear(g.failedAssign)
 	g.mu.Unlock()
 }
 
-func (g *ExtGuard) PersistentCapForName(lowerName string) int {
+func (g *ExtGuard) SetPersistentCapRules(rules map[string]int) {
 	g.mu.Lock()
-	mb := g.persistentMB[strings.ToLower(strings.TrimSpace(lowerName))]
+	mode := g.capMode
+	agg := g.aggregateMulti
 	g.mu.Unlock()
-	return mb
+	g.SetPolicy(rules, mode, agg)
+}
+
+func (g *ExtGuard) CapMode() string {
+	g.mu.Lock()
+	m := g.capMode
+	g.mu.Unlock()
+	return m
+}
+
+func (g *ExtGuard) AggregateMultiProc() bool {
+	g.mu.Lock()
+	a := g.aggregateMulti
+	g.mu.Unlock()
+	return a
+}
+
+func (g *ExtGuard) PersistentCapForName(lowerName string) int {
+	name := strings.ToLower(strings.TrimSpace(lowerName))
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if mb, ok := g.persistentMB[name]; ok {
+		return mb
+	}
+	for pat, mb := range g.persistentMB {
+		if config.IsWildcardPattern(pat) && config.MatchProcessPattern(pat, name) {
+			return mb
+		}
+	}
+	return 0
 }
 
 func (g *ExtGuard) ListSavedCapRules() []SavedCapRule {
@@ -104,6 +208,26 @@ func (g *ExtGuard) ListSavedCapRules() []SavedCapRule {
 	return out
 }
 
+// RuleStatus returns the latest live enforcement telemetry for a saved cap rule pattern.
+func (g *ExtGuard) RuleStatus(pattern string) RuleCapStatus {
+	pat := strings.ToLower(strings.TrimSpace(pattern))
+	g.mu.Lock()
+	st, ok := g.ruleStatuses[pat]
+	if !ok {
+		st = RuleCapStatus{
+			Pattern:   pat,
+			CapMB:     g.persistentMB[pat],
+			TrimCount: g.ruleTrimTotals[pat],
+		}
+		if t, has := g.ruleLastTrim[pat]; has {
+			st.LastTrimAt = t
+		}
+	}
+	g.mu.Unlock()
+	return st
+}
+
+// ActiveCapMB returns the effective per-PID cap (MB) currently armed for key, or 0 if uncapped.
 func (g *ExtGuard) ActiveCapMB(key ProcKey) int {
 	g.mu.Lock()
 	entry, ok := g.activeCaps[key]
@@ -111,7 +235,21 @@ func (g *ExtGuard) ActiveCapMB(key ProcKey) int {
 	if !ok {
 		return 0
 	}
-	return entry.capMB
+	if entry.effectivePIDMB > 0 {
+		return entry.effectivePIDMB
+	}
+	return entry.ruleCapMB
+}
+
+// ActiveRuleCapMB returns both the PID's effective working-set budget and the rule's configured limit.
+func (g *ExtGuard) ActiveRuleCapMB(key ProcKey) (effectiveMB int, ruleCapMB int) {
+	g.mu.Lock()
+	entry, ok := g.activeCaps[key]
+	g.mu.Unlock()
+	if !ok {
+		return 0, 0
+	}
+	return entry.effectivePIDMB, entry.ruleCapMB
 }
 
 func (g *ExtGuard) ActiveCapCount() int {
@@ -121,54 +259,240 @@ func (g *ExtGuard) ActiveCapCount() int {
 	return n
 }
 
+// ComputePerPIDBudgets distributes a rule's MB limit across matched live processes.
+// When aggregate is true and multiple instances exist (e.g. Edge/Chrome/VS Code), budgets are
+// allocated proportionally so total resident RAM across all instances stays within ruleCapMB
+// without starving tiny helper processes.
+func ComputePerPIDBudgets(procs []ProcEntry, ruleCapMB int, aggregate bool) map[ProcKey]int {
+	budgets := make(map[ProcKey]int, len(procs))
+	if len(procs) == 0 || ruleCapMB <= 0 {
+		return budgets
+	}
+	if !aggregate || len(procs) == 1 {
+		for _, p := range procs {
+			budgets[p.Key] = ruleCapMB
+		}
+		return budgets
+	}
+
+	wsOf := func(p ProcEntry) float64 {
+		b := p.PrivateWSBytes
+		if b <= 0 {
+			b = int64(p.WorkingSet)
+		}
+		if b <= 0 {
+			return 0
+		}
+		return float64(b) / (1024 * 1024)
+	}
+
+	minFloor := minMultiProcFloorMB
+	if len(procs)*minFloor > ruleCapMB {
+		minFloor = ruleCapMB / len(procs)
+		if minFloor < absMinPerPIDFloorMB {
+			minFloor = absMinPerPIDFloorMB
+		}
+	}
+
+	totalWS := 0.0
+	for _, p := range procs {
+		totalWS += wsOf(p)
+	}
+
+	// Under aggregate budget: share spare headroom across instances so each PID stays bounded
+	// without triggering unnecessary page eviction while total usage is already safe.
+	if totalWS <= float64(ruleCapMB) {
+		spareEach := (float64(ruleCapMB) - totalWS) / float64(len(procs))
+		for _, p := range procs {
+			target := int(math.Ceil(wsOf(p) + spareEach))
+			if target < minFloor {
+				target = minFloor
+			}
+			if target > ruleCapMB {
+				target = ruleCapMB
+			}
+			budgets[p.Key] = target
+		}
+		return budgets
+	}
+
+	// Over aggregate budget: keep tiny helpers at minFloor and shrink oversized instances
+	// proportionally so combined physical RAM drops right back below ruleCapMB.
+	var large []ProcEntry
+	largeTotalWS := 0.0
+	smallBudgetSum := 0
+	for _, p := range procs {
+		ws := wsOf(p)
+		if ws <= float64(minFloor) {
+			budgets[p.Key] = minFloor
+			smallBudgetSum += minFloor
+		} else {
+			large = append(large, p)
+			largeTotalWS += ws
+		}
+	}
+
+	if len(large) == 0 {
+		return budgets
+	}
+
+	remBudget := float64(ruleCapMB - smallBudgetSum)
+	if remBudget < float64(len(large)*absMinPerPIDFloorMB) {
+		perLarge := int(math.Floor(float64(ruleCapMB) / float64(len(procs))))
+		if perLarge < absMinPerPIDFloorMB {
+			perLarge = absMinPerPIDFloorMB
+		}
+		for _, p := range large {
+			budgets[p.Key] = perLarge
+		}
+		return budgets
+	}
+
+	for _, p := range large {
+		share := remBudget * (wsOf(p) / largeTotalWS)
+		target := int(math.Round(share))
+		if target < minFloor {
+			target = minFloor
+		}
+		if target > ruleCapMB {
+			target = ruleCapMB
+		}
+		budgets[p.Key] = target
+	}
+	return budgets
+}
+
+// ApplyProcessMemoryCap immediately applies a memory cap to a single live process.
+// In working_set mode (default) it arms a kernel hard Working Set ceiling; in hard_commit mode
+// it additionally attaches a Windows Job Object virtual Commit limit.
 func (g *ExtGuard) ApplyProcessMemoryCap(key ProcKey, procName string, capMB int) error {
 	if capMB < 64 {
-		return fmt.Errorf("内存硬上限不能低于 64 MB")
+		return fmt.Errorf("内存限额不能低于 64 MB")
 	}
-	limitBytes := uintptr(capMB) * 1024 * 1024
+	g.mu.Lock()
+	mode := g.capMode
+	g.mu.Unlock()
+	_, err := g.applyPIDCap(key, strings.ToLower(procName), strings.ToLower(procName), capMB, capMB, mode, 0, true)
+	return err
+}
+
+func (g *ExtGuard) applyPIDCap(
+	key ProcKey,
+	procName string,
+	rulePattern string,
+	ruleCapMB int,
+	pidCapMB int,
+	mode string,
+	currentPrivWSMB float64,
+	forceTrimIfOver bool,
+) (trimmed bool, err error) {
+	if pidCapMB < absMinPerPIDFloorMB {
+		pidCapMB = absMinPerPIDFloorMB
+	}
+	wsLimitBytes := uintptr(pidCapMB) * 1024 * 1024
+	now := time.Now()
 
 	g.mu.Lock()
 	existing, hasExisting := g.activeCaps[key]
 	g.mu.Unlock()
 
-	if hasExisting && existing.jobHandle != 0 {
-		if err := winapi.SetJobProcessMemoryLimit(existing.jobHandle, limitBytes); err != nil {
-			return err
+	hProc, errOpen := winapi.OpenVerifiedQuotaProcess(key.PID, key.CreateTime)
+	if errOpen != nil || hProc == 0 {
+		return false, fmt.Errorf("%s", humanizeCapError(errOpen))
+	}
+	defer winapi.CloseHandle(hProc)
+
+	origMin := existing.origWSMin
+	origMax := existing.origWSMax
+	origFlags := existing.origWSFlags
+	if !hasExisting || !existing.wsCapped {
+		if qMin, qMax, qFlags, qErr := winapi.GetProcessWorkingSetQuota(hProc); qErr == nil {
+			origMin, origMax, origFlags = qMin, qMax, qFlags
 		}
-		g.mu.Lock()
-		if cur, stillThere := g.activeCaps[key]; stillThere && cur.jobHandle == existing.jobHandle {
-			cur.capMB = capMB
-			g.activeCaps[key] = cur
-		}
-		g.mu.Unlock()
-		return nil
 	}
 
-	hJob, err := winapi.CreateAnonymousJobObject()
-	if err != nil {
-		return err
+	if errCap := winapi.HardCapProcessWorkingSet(hProc, wsLimitBytes); errCap != nil {
+		return false, fmt.Errorf("%s", humanizeCapError(errCap))
 	}
-	if err := winapi.SetJobProcessMemoryLimit(hJob, limitBytes); err != nil {
-		winapi.CloseHandle(hJob)
-		return err
+
+	lastTrim := existing.lastTrim
+	overBudget := currentPrivWSMB > float64(pidCapMB)*1.05
+	if overBudget && (forceTrimIfOver || lastTrim.IsZero() || now.Sub(lastTrim) >= activeTrimCooldown) {
+		// Flush resident pages first, then immediately re-arm the hard Working Set ceiling so
+		// Windows visibly drops physical RAM right now and holds it under pidCapMB as pages fault back in.
+		_ = winapi.EmptyProcessWorkingSet(hProc)
+		_ = winapi.HardCapProcessWorkingSet(hProc, wsLimitBytes)
+		lastTrim = now
+		trimmed = true
 	}
-	if err := winapi.AssignVerifiedPIDToJobObject(hJob, key.PID, key.CreateTime); err != nil {
-		winapi.CloseHandle(hJob)
-		return err
+
+	// Manage optional Job Object Commit limit in hard_commit mode.
+	jobHandle := existing.jobHandle
+	jobCapMB := existing.jobCapMB
+	if mode == config.MemoryCapModeHardCommit {
+		commitLimitBytes := uintptr(ruleCapMB) * 1024 * 1024
+		if jobHandle != 0 {
+			if jobCapMB != ruleCapMB {
+				if errSet := winapi.SetJobProcessMemoryLimit(jobHandle, commitLimitBytes); errSet == nil {
+					jobCapMB = ruleCapMB
+				}
+			}
+		} else {
+			if hJob, errJob := winapi.CreateAnonymousJobObject(); errJob == nil {
+				if errSet := winapi.SetJobProcessMemoryLimit(hJob, commitLimitBytes); errSet == nil {
+					if errAssign := winapi.AssignVerifiedPIDToJobObject(hJob, key.PID, key.CreateTime); errAssign == nil {
+						jobHandle = hJob
+						jobCapMB = ruleCapMB
+					} else {
+						winapi.CloseHandle(hJob)
+					}
+				} else {
+					winapi.CloseHandle(hJob)
+				}
+			}
+		}
+	} else if jobHandle != 0 {
+		_ = winapi.SetJobProcessMemoryLimit(jobHandle, 0)
+		winapi.CloseHandle(jobHandle)
+		jobHandle = 0
+		jobCapMB = 0
 	}
 
 	g.mu.Lock()
-	if prev, raced := g.activeCaps[key]; raced && prev.jobHandle != 0 {
+	if prev, raced := g.activeCaps[key]; raced && prev.jobHandle != 0 && prev.jobHandle != jobHandle {
 		_ = winapi.SetJobProcessMemoryLimit(prev.jobHandle, 0)
 		winapi.CloseHandle(prev.jobHandle)
 	}
-	g.activeCaps[key] = activeJobCap{
-		jobHandle: hJob,
-		capMB:     capMB,
-		procName:  strings.ToLower(procName),
+	g.activeCaps[key] = activeCapEntry{
+		rulePattern:    rulePattern,
+		ruleCapMB:      ruleCapMB,
+		effectivePIDMB: pidCapMB,
+		mode:           mode,
+		procName:       strings.ToLower(procName),
+		wsCapped:       true,
+		origWSMin:      origMin,
+		origWSMax:      origMax,
+		origWSFlags:    origFlags,
+		jobHandle:      jobHandle,
+		jobCapMB:       jobCapMB,
+		lastTrim:       lastTrim,
 	}
+	delete(g.failedAssign, key)
 	g.mu.Unlock()
-	return nil
+	return trimmed, nil
+}
+
+func restoreActiveCapEntry(key ProcKey, entry activeCapEntry) {
+	if entry.wsCapped {
+		if hProc, err := winapi.OpenVerifiedQuotaProcess(key.PID, key.CreateTime); err == nil && hProc != 0 {
+			_ = winapi.RestoreProcessWorkingSetQuota(hProc, entry.origWSMin, entry.origWSMax, entry.origWSFlags)
+			winapi.CloseHandle(hProc)
+		}
+	}
+	if entry.jobHandle != 0 {
+		_ = winapi.SetJobProcessMemoryLimit(entry.jobHandle, 0)
+		winapi.CloseHandle(entry.jobHandle)
+	}
 }
 
 func (g *ExtGuard) LiftProcessMemoryCap(key ProcKey) bool {
@@ -177,25 +501,28 @@ func (g *ExtGuard) LiftProcessMemoryCap(key ProcKey) bool {
 	if ok {
 		delete(g.activeCaps, key)
 	}
+	delete(g.failedAssign, key)
 	g.mu.Unlock()
 
-	if !ok || entry.jobHandle == 0 {
+	if !ok {
 		return false
 	}
-	_ = winapi.SetJobProcessMemoryLimit(entry.jobHandle, 0)
-	winapi.CloseHandle(entry.jobHandle)
+	restoreActiveCapEntry(key, entry)
 	return true
 }
 
-func (g *ExtGuard) LiftCapsByName(lowerName string) int {
-	target := strings.ToLower(strings.TrimSpace(lowerName))
+func (g *ExtGuard) LiftCapsByName(patternOrName string) int {
+	target := strings.ToLower(strings.TrimSpace(patternOrName))
 	g.mu.Lock()
 	var keys []ProcKey
 	for k, v := range g.activeCaps {
-		if v.procName == target {
+		if v.rulePattern == target || v.procName == target || config.MatchProcessPattern(target, v.procName) {
 			keys = append(keys, k)
 		}
 	}
+	delete(g.ruleStatuses, target)
+	delete(g.ruleTrimTotals, target)
+	delete(g.ruleLastTrim, target)
 	g.mu.Unlock()
 
 	lifted := 0
@@ -207,25 +534,31 @@ func (g *ExtGuard) LiftCapsByName(lowerName string) int {
 	return lifted
 }
 
-// EnforcePersistentCaps binds newly spawned processes matching saved cap rules (with backoff on
-// sandboxed/PPL processes that deny Job assignment) and trims resident WS at 88% commit watermark
-// to relieve host RAM pressure (note: Job Object enforces private Commit, not Working Set).
-func (g *ExtGuard) EnforcePersistentCaps(snap *SystemSnapshot) int {
+// EnforcePersistentCaps reconciles all saved memory cap rules against live processes:
+//   - Prunes exited PIDs and lifts caps for removed rules
+//   - Computes per-PID Working Set budgets (optionally aggregated across multi-process apps)
+//   - Arms kernel hard Working Set limits and actively trims oversized processes
+//   - Optionally attaches Job Object Commit limits in hard_commit mode
+//   - Updates truthful per-rule telemetry (ActiveCount, FailedCount, TotalWSMB, TrimCount)
+func (g *ExtGuard) EnforcePersistentCaps(snap *SystemSnapshot) CapEnforcementSummary {
+	var summary CapEnforcementSummary
 	if snap == nil {
-		return 0
+		return summary
 	}
 
 	now := time.Now()
 	g.mu.Lock()
-	var dead []uintptr
+	var deadJobs []uintptr
 	for k, v := range g.activeCaps {
 		if _, alive := snap.AliveKeys[k]; !alive {
-			dead = append(dead, v.jobHandle)
+			if v.jobHandle != 0 {
+				deadJobs = append(deadJobs, v.jobHandle)
+			}
 			delete(g.activeCaps, k)
 		}
 	}
-	for k, until := range g.failedAssign {
-		if _, alive := snap.AliveKeys[k]; !alive || now.After(until) {
+	for k, f := range g.failedAssign {
+		if _, alive := snap.AliveKeys[k]; !alive || now.After(f.until) {
 			delete(g.failedAssign, k)
 		}
 	}
@@ -233,77 +566,225 @@ func (g *ExtGuard) EnforcePersistentCaps(snap *SystemSnapshot) int {
 	for k, v := range g.persistentMB {
 		rules[k] = v
 	}
+	mode := g.capMode
+	agg := g.aggregateMulti
 	g.mu.Unlock()
 
-	for _, h := range dead {
+	for _, h := range deadJobs {
 		winapi.CloseHandle(h)
 	}
 
-	if len(rules) == 0 {
-		return 0
+	// Build deterministic rule matching order: exact names first, then wildcards alphabetically.
+	exactRules := make([]string, 0, len(rules))
+	wildRules := make([]string, 0, len(rules))
+	for pat := range rules {
+		if config.IsWildcardPattern(pat) {
+			wildRules = append(wildRules, pat)
+		} else {
+			exactRules = append(exactRules, pat)
+		}
 	}
+	sort.Strings(exactRules)
+	sort.Strings(wildRules)
 
-	applied := 0
+	matchedByRule := make(map[string][]ProcEntry, len(rules))
+	matchedKeys := make(map[ProcKey]string, 32)
 	for _, p := range snap.Procs {
 		if p.ExemptReason == ExemptSelfOrSystem || p.ExemptReason == ExemptMicroWhitelist {
 			continue
 		}
-		capMB, wanted := rules[p.LowerName]
-		if !wanted {
-			continue
-		}
-		if g.ActiveCapMB(p.Key) != capMB {
-			g.mu.Lock()
-			retryUntil, blocked := g.failedAssign[p.Key]
-			g.mu.Unlock()
-			if blocked && now.Before(retryUntil) {
-				continue
-			}
-			if err := g.ApplyProcessMemoryCap(p.Key, p.LowerName, capMB); err == nil {
-				applied++
-			} else {
-				g.mu.Lock()
-				g.failedAssign[p.Key] = now.Add(assignRetryCooldown)
-				g.mu.Unlock()
-				continue
-			}
-		}
-
-		// At 88% Commit watermark, trim physical working set at most once per 30s to relieve host RAM pressure.
-		if IsNearCap(p.CommitBytes, capMB) {
-			g.mu.Lock()
-			entry, ok := g.activeCaps[p.Key]
-			due := ok && now.Sub(entry.lastSoftRelief) >= 30*time.Second
-			if due {
-				entry.lastSoftRelief = now
-				g.activeCaps[p.Key] = entry
-			}
-			g.mu.Unlock()
-
-			if due {
-				if h, err := winapi.OpenVerifiedProcess(p.Key.PID, p.Key.CreateTime); err == nil && h != 0 {
-					_ = winapi.EmptyProcessWorkingSet(h)
-					winapi.CloseHandle(h)
+		rulePat := ""
+		if _, ok := rules[p.LowerName]; ok {
+			rulePat = p.LowerName
+		} else {
+			for _, wp := range wildRules {
+				if config.MatchProcessPattern(wp, p.LowerName) {
+					rulePat = wp
+					break
 				}
 			}
 		}
+		if rulePat != "" {
+			matchedByRule[rulePat] = append(matchedByRule[rulePat], *p)
+			matchedKeys[p.Key] = rulePat
+		}
 	}
-	return applied
+
+	// Lift caps on any live processes whose rule was deleted or changed to no longer match.
+	g.mu.Lock()
+	var staleKeys []ProcKey
+	for k := range g.activeCaps {
+		if _, stillMatched := matchedKeys[k]; !stillMatched {
+			staleKeys = append(staleKeys, k)
+		}
+	}
+	g.mu.Unlock()
+	for _, k := range staleKeys {
+		g.LiftProcessMemoryCap(k)
+	}
+
+	if len(rules) == 0 {
+		g.mu.Lock()
+		clear(g.ruleStatuses)
+		g.mu.Unlock()
+		return summary
+	}
+
+	allPatterns := append(exactRules, wildRules...)
+	trimmedNameSet := make(map[string]struct{}, 4)
+
+	for _, pat := range allPatterns {
+		ruleCapMB := rules[pat]
+		group := matchedByRule[pat]
+		budgets := ComputePerPIDBudgets(group, ruleCapMB, agg)
+
+		st := RuleCapStatus{
+			Pattern:      pat,
+			CapMB:        ruleCapMB,
+			MatchedCount: len(group),
+		}
+
+		for _, p := range group {
+			privWSMB := float64(p.PrivateWSBytes) / (1024 * 1024)
+			if privWSMB <= 0 {
+				privWSMB = float64(p.WorkingSet) / (1024 * 1024)
+			}
+			commitMB := float64(p.CommitBytes) / (1024 * 1024)
+			st.TotalWSMB += privWSMB
+			st.TotalCommitMB += commitMB
+			if privWSMB > st.MaxPIDWSMB {
+				st.MaxPIDWSMB = privWSMB
+			}
+			if commitMB > st.MaxPIDCommitMB {
+				st.MaxPIDCommitMB = commitMB
+			}
+
+			pidCapMB := budgets[p.Key]
+
+			g.mu.Lock()
+			cur, isActive := g.activeCaps[p.Key]
+			failEntry, isBlocked := g.failedAssign[p.Key]
+			g.mu.Unlock()
+
+			needsApply := !isActive ||
+				cur.rulePattern != pat ||
+				cur.ruleCapMB != ruleCapMB ||
+				cur.effectivePIDMB != pidCapMB ||
+				cur.mode != mode
+
+			if needsApply {
+				if isBlocked && now.Before(failEntry.until) {
+					st.FailedCount++
+					if st.LastError == "" {
+						st.LastError = failEntry.reason
+					}
+					continue
+				}
+				didTrim, errApply := g.applyPIDCap(p.Key, p.LowerName, pat, ruleCapMB, pidCapMB, mode, privWSMB, !isActive || pidCapMB < cur.effectivePIDMB)
+				if errApply != nil {
+					reason := errApply.Error()
+					g.mu.Lock()
+					g.failedAssign[p.Key] = failedCapEntry{until: now.Add(assignRetryCooldown), reason: reason}
+					g.mu.Unlock()
+					st.FailedCount++
+					if st.LastError == "" {
+						st.LastError = reason
+					}
+					summary.Failed++
+					continue
+				}
+				if !isActive {
+					summary.NewlyCapped++
+				}
+				st.ActiveCount++
+				if didTrim {
+					summary.Trimmed++
+					g.recordRuleTrim(pat, now)
+					if _, seen := trimmedNameSet[p.Name]; !seen {
+						trimmedNameSet[p.Name] = struct{}{}
+						summary.TrimmedNames = append(summary.TrimmedNames, p.Name)
+					}
+				}
+				continue
+			}
+
+			st.ActiveCount++
+
+			// Active over-budget guard: if resident RAM drifted above the PID's budget (or Commit
+			// reached 88% in hard_commit mode), trim resident pages and re-arm the hard WS cap.
+			overWS := privWSMB > float64(pidCapMB)*1.08
+			nearCommit := mode == config.MemoryCapModeHardCommit && IsNearCap(p.CommitBytes, ruleCapMB)
+			if overWS || nearCommit {
+				g.mu.Lock()
+				entry, ok := g.activeCaps[p.Key]
+				due := ok && now.Sub(entry.lastTrim) >= activeTrimCooldown
+				if due {
+					entry.lastTrim = now
+					g.activeCaps[p.Key] = entry
+				}
+				g.mu.Unlock()
+
+				if due {
+					if h, err := winapi.OpenVerifiedQuotaProcess(p.Key.PID, p.Key.CreateTime); err == nil && h != 0 {
+						_ = winapi.EmptyProcessWorkingSet(h)
+						_ = winapi.HardCapProcessWorkingSet(h, uintptr(pidCapMB)*1024*1024)
+						winapi.CloseHandle(h)
+						summary.Trimmed++
+						g.recordRuleTrim(pat, now)
+						if _, seen := trimmedNameSet[p.Name]; !seen {
+							trimmedNameSet[p.Name] = struct{}{}
+							summary.TrimmedNames = append(summary.TrimmedNames, p.Name)
+						}
+					}
+				}
+			}
+		}
+
+		g.mu.Lock()
+		st.TrimCount = g.ruleTrimTotals[pat]
+		st.LastTrimAt = g.ruleLastTrim[pat]
+		g.ruleStatuses[pat] = st
+		g.mu.Unlock()
+	}
+
+	return summary
+}
+
+func (g *ExtGuard) recordRuleTrim(pat string, at time.Time) {
+	g.mu.Lock()
+	g.ruleTrimTotals[pat]++
+	g.ruleLastTrim[pat] = at
+	g.mu.Unlock()
+}
+
+func humanizeCapError(err error) string {
+	if err == nil {
+		return "未知错误"
+	}
+	if errors.Is(err, syscall.ERROR_ACCESS_DENIED) {
+		return "拒绝访问（系统保护、反作弊或权限不足）"
+	}
+	msg := strings.ToLower(err.Error())
+	if strings.Contains(msg, "access is denied") || strings.Contains(msg, "拒绝访问") {
+		return "拒绝访问（系统保护、反作弊或权限不足）"
+	}
+	if strings.Contains(msg, "reused") || strings.Contains(msg, "exited") {
+		return "进程已退出"
+	}
+	return err.Error()
 }
 
 func (g *ExtGuard) ReleaseAll() int {
 	g.mu.Lock()
 	all := g.activeCaps
-	g.activeCaps = make(map[ProcKey]activeJobCap)
+	g.activeCaps = make(map[ProcKey]activeCapEntry)
+	clear(g.failedAssign)
 	g.mu.Unlock()
 
 	count := 0
-	for _, v := range all {
-		if v.jobHandle != 0 {
-			_ = winapi.SetJobProcessMemoryLimit(v.jobHandle, 0)
-			winapi.CloseHandle(v.jobHandle)
-			count++
-		}
+	for k, v := range all {
+		restoreActiveCapEntry(k, v)
+		count++
 	}
 	return count
 }
