@@ -1,0 +1,1791 @@
+//go:build windows && amd64
+
+package ui
+
+import (
+	"fmt"
+	"log"
+	"os"
+	"path/filepath"
+	"runtime"
+	"runtime/debug"
+	"slices"
+	"sort"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+	"veilmem/internal/config"
+	"veilmem/internal/engine"
+	"veilmem/internal/winapi"
+
+	"github.com/egoist/mygo"
+	_ "github.com/egoist/mygo/locales/zh-Hans"
+	"github.com/egoist/mygo/ui"
+)
+
+const (
+	AppVersion     = "0.1.0"
+	historyRingLen = 48
+)
+
+type procStatusKind uint8
+
+const (
+	statusMonitor procStatusKind = iota
+	statusForeground
+	statusAudio
+	statusCustomWL
+	statusCoreWL
+	statusSystem
+	statusDyed
+	statusBlacklisted
+	statusCooldown
+)
+
+type procRowView struct {
+	Key               engine.ProcKey
+	Name              string
+	LowerName         string
+	PIDStr            string
+	PrivWSMB          float64
+	PrivWSStr         string
+	CommitMB          float64
+	CommitStr         string
+	CPUPct            float64
+	CPUStr            string
+	StatusKind        procStatusKind
+	StatusText        string
+	MatchedRule       string
+	CapMB             int
+	CapPct            int
+	NearCap           bool
+	IsDyed            bool
+	IsSystemCore      bool
+	IsCoreProtected   bool
+	IsDynamicExempt   bool
+	InCustomWhitelist bool
+	InBlacklist       bool
+	IsWSL             bool
+}
+
+type pendingRowActionKind uint8
+
+const (
+	rowActionNone pendingRowActionKind = iota
+	rowActionStripWS
+	rowActionDye
+	rowActionRestore
+	rowActionSetCap
+	rowActionLiftCap
+	rowActionAddWhitelist
+	rowActionRemoveWhitelist
+	rowActionAddBlacklist
+	rowActionRemoveBlacklist
+	rowActionReliefWSL
+)
+
+type pendingRowAction struct {
+	kind  pendingRowActionKind
+	row   procRowView
+	capMB int
+}
+
+type Shell struct {
+	gov         *engine.Governor
+	snapshotter *engine.Snapshotter
+	ledger      *engine.Ledger
+	reaper      *engine.Reaper
+	extGuard    *engine.ExtGuard
+	logger      *log.Logger
+
+	cfgPath     string
+	exePath     string
+	isElevated  bool
+	privWarning string
+	cfg         config.Config
+
+	explicitQuit      atomic.Bool
+	reapBusy          atomic.Bool
+	wslBusy           atomic.Bool
+	uiUpdatePending   atomic.Bool
+	trayUpdatePending atomic.Bool
+	activeHotkey      string
+	lastTrayPct       int
+	lastTrayBat       bool
+	lastTrayWarn      int
+	lastTrayDanger    int
+
+	mu                sync.Mutex
+	tray              *mygo.Tray
+	win               *mygo.Window
+	flyout            *mygo.Window
+	uninstallTrayHook func()
+
+	// View state (read/mutated strictly on MyGo main thread)
+	activeTab         int // 0=概览, 1=进程, 2=名单, 3=日志, 4=设置
+	sortMode          int
+	lastUIRefresh     time.Time
+	pendingToast      string
+	queuedRowAction   pendingRowAction
+	memStatus         winapi.MemoryStatusEx
+	memList           winapi.SystemMemoryListInformation
+	fileCacheInfo     winapi.SystemFileCacheInformation
+	powerSnap         winapi.PowerStateSnapshot
+	fullscreenActive  bool
+	dyedCount         int
+	cappedCount       int
+	sessionCleanCount int
+	sessionFreedMB    float64
+	wslAlive          bool
+	wslResidentMB     float64
+	autostartEnabled  bool
+	autostartErr      string
+	overlayMode       int
+	displayHz         uint32
+	lastReport        *engine.ReapReport
+	flyoutTopProcs    []topProcSummary
+
+	// Zero-allocation fixed ring buffer for Overview memory & P0 sparkline
+	loadHistory [historyRingLen]uint8
+	p0History   [historyRingLen]uint8
+	historyHead int
+	historyCnt  int
+
+	procTableState ui.ListState
+	procFilterMode int // 0=全部, 1=可优化, 2=已节能, 3=白名单, 4=黑名单, 5=限额
+	selectedProc   int
+	selectedKey    engine.ProcKey
+	filterQuery    string
+	customCapEdit  string
+	allProcs       []procRowView
+	filteredProcs  []procRowView
+
+	// Preset Center Modal & Flyout Menu Open state
+	presetModalOpen      bool
+	presetModalMode      int // 0=白名单, 1=黑名单, 2=内存限额
+	presetCatIndex       int
+	presetSearch         string
+	presetOnlyRunning    bool
+	presetSelected       map[string]bool
+	flyoutCleanMenuOpen  bool
+	flyoutPolicyMenuOpen bool
+	flyoutPauseMenuOpen  bool
+
+	// Rules manager (Whitelist / Blacklist / Caps / Core Protection) & Popover/Modal state
+	quickPolicyOpen    bool
+	ruleSubTab         int
+	ruleSearch         string
+	rulePatternInput   string
+	ruleNoteInput      string
+	ruleEditIndex      int
+	rulePickerModal    bool
+	rulePickerQuery    string
+	ruleClearConfirm   bool
+	capRuleNameInput   string
+	capRuleMBInput     string
+	capPickerModal     bool
+	capPickerQuery     string
+	runningProcSummary []runningProcCount
+
+	// Activity log view state
+	logFilterKind int
+	logSearch     string
+
+	exclusionsEdit  string
+	hotkeyEdit      string
+	hotkeyErr       string
+	intervalMinEdit string
+}
+
+func NewShell(
+	gov *engine.Governor,
+	snapshotter *engine.Snapshotter,
+	ledger *engine.Ledger,
+	reaper *engine.Reaper,
+	extGuard *engine.ExtGuard,
+	cfg config.Config,
+	cfgPath string,
+	isElevated bool,
+	privWarning string,
+	logger *log.Logger,
+) *Shell {
+	exe, _ := os.Executable()
+	if absExe, err := filepath.Abs(exe); err == nil {
+		exe = absExe
+	}
+	autostartOn := winapi.IsAutostartTaskRegistered()
+	if autostartOn && isElevated && exe != "" && !strings.EqualFold(cfg.LastRegisteredExePath, exe) {
+		if winapi.SetAutostartTask(true, exe) == nil {
+			cfg.LastRegisteredExePath = exe
+			if err := cfg.Save(cfgPath); err != nil && logger != nil {
+				logger.Printf("[Config] Failed to persist autostart exe path: %v", err)
+			}
+		}
+	}
+	initInterval := "30"
+	if cfg.AutoCleanIntervalMin > 0 {
+		initInterval = fmt.Sprintf("%d", cfg.AutoCleanIntervalMin)
+	}
+	s := &Shell{
+		gov:              gov,
+		snapshotter:      snapshotter,
+		ledger:           ledger,
+		reaper:           reaper,
+		extGuard:         extGuard,
+		logger:           logger,
+		cfgPath:          cfgPath,
+		exePath:          exe,
+		isElevated:       isElevated,
+		privWarning:      privWarning,
+		cfg:              cfg,
+		lastTrayPct:      -1,
+		selectedProc:     -1,
+		ruleEditIndex:    -1,
+		autostartEnabled: autostartOn,
+		exclusionsEdit:   cfg.ExclusionsCSV(),
+		hotkeyEdit:       cfg.GlobalHotkey,
+		intervalMinEdit:  initInterval,
+	}
+	s.procTableState.Selected = &s.selectedProc
+	s.procTableState.RoundRows = true
+	s.procTableState.KeepOffset = true
+	s.procTableState.Key = func(row int) any {
+		if row >= 0 && row < len(s.filteredProcs) {
+			return s.filteredProcs[row].Key
+		}
+		return row
+	}
+	s.procTableState.CellMenu = s.buildProcessCellMenu
+	return s
+}
+
+func (s *Shell) saveConfigOrToast() bool {
+	if err := s.cfg.Save(s.cfgPath); err != nil {
+		s.logf("[Config] Save(%s) failed: %v", s.cfgPath, err)
+		if s.hasOpenWindow() {
+			s.pendingToast = fmt.Sprintf("配置保存失败（%v）", err)
+		}
+		return false
+	}
+	return true
+}
+
+// notifyUser delivers immediate visual feedback: in-window Toast when the console is open,
+// or a native Windows notification (reusing the single tray icon) when running silently in tray.
+// Never queues stale pendingToast while the main window is closed.
+func (s *Shell) notifyUser(title, body string, isAuto bool) {
+	if s.hasOpenWindow() {
+		s.pendingToast = body
+		s.invalidateWindow()
+		return
+	}
+	allow := s.cfg.NotifyOnManualClean
+	if isAuto {
+		allow = s.cfg.NotifyOnAutoClean
+	}
+	if !allow || s.tray == nil {
+		return
+	}
+	n := mygo.NewNotification(mygo.NotificationOptions{
+		ID:     "veilmem-status",
+		Title:  title,
+		Body:   body,
+		Silent: s.cfg.NotifySilent,
+		Image:  RenderAppIconPNG(),
+	})
+	_ = n.Show()
+}
+
+func (s *Shell) Run(forceMinimized bool) error {
+	mygo.App.SetName("VeilMem")
+	if !mygo.App.RequestSingleInstanceLock() {
+		return nil
+	}
+
+	mygo.App.OnSecondInstance(func(args []string, cwd string) {
+		if slices.Contains(args, "-minimized") || slices.Contains(args, "--minimized") {
+			return
+		}
+		s.OpenOrFocusConsole()
+	})
+
+	mygo.App.OnWindowAllClosed(func() {})
+
+	mygo.App.OnWillQuit(func(e *mygo.QuitEvent) {
+		if !s.explicitQuit.Load() {
+			e.PreventDefault()
+		}
+	})
+
+	mygo.App.OnQuit(func() {
+		s.explicitQuit.Store(true)
+		if s.uninstallTrayHook != nil {
+			s.uninstallTrayHook()
+			s.uninstallTrayHook = nil
+		}
+		if s.activeHotkey != "" {
+			mygo.GlobalShortcut.Unregister(s.activeHotkey)
+		}
+		s.gov.Stop()
+	})
+
+	s.gov.SetOnStateChange(func() {
+		if s.explicitQuit.Load() {
+			return
+		}
+		if !s.uiUpdatePending.CompareAndSwap(false, true) {
+			return
+		}
+		go func() {
+			mygo.RunOnMain(func() {
+				s.uiUpdatePending.Store(false)
+				if s.explicitQuit.Load() {
+					return
+				}
+				hasWin := s.hasOpenWindow()
+				if hasWin {
+					s.refreshTelemetry(s.activeTab == 1)
+					s.updateTrayAppearance(false)
+					s.invalidateWindow()
+				} else {
+					s.updateTrayAppearance(false)
+				}
+				s.invalidateFlyout()
+			})
+		}()
+	})
+
+	s.gov.SetOnTrayRefresh(func() {
+		if s.explicitQuit.Load() {
+			return
+		}
+		if !s.trayUpdatePending.CompareAndSwap(false, true) {
+			return
+		}
+		go func() {
+			mygo.RunOnMain(func() {
+				s.trayUpdatePending.Store(false)
+				if s.explicitQuit.Load() {
+					return
+				}
+				s.updateTrayAppearance(false)
+			})
+		}()
+	})
+
+	s.gov.SetOnAutoCleanDone(func(rep *engine.ReapReport) {
+		if rep == nil || s.explicitQuit.Load() {
+			return
+		}
+		go func() {
+			mygo.RunOnMain(func() {
+				if s.explicitQuit.Load() {
+					return
+				}
+				s.updateTrayAppearance(true)
+				s.notifyUser("VeilMem · "+rep.DisplayLabel(), formatCompactReapSummary(rep), true)
+			})
+		}()
+	})
+
+	mygo.App.WhenReady(func() {
+		if err := s.gov.Start(); err != nil {
+			s.logf("[Fatal] Governor start failed: %v", err)
+			s.RequestQuit()
+			return
+		}
+
+		s.initSystemTray()
+		s.rebindGlobalHotkey(s.cfg.GlobalHotkey)
+		s.refreshTelemetry(false)
+		s.updateTrayAppearance(true)
+
+		if !forceMinimized && !s.cfg.StartMinimized {
+			s.OpenOrFocusConsole()
+		} else {
+			runtime.GC()
+			debug.FreeOSMemory()
+			winapi.OptimizeSelfResources()
+		}
+	})
+
+	return mygo.App.Run()
+}
+
+func (s *Shell) RequestQuit() {
+	s.explicitQuit.Store(true)
+	mygo.App.Quit()
+}
+
+func (s *Shell) RelaunchAsAdmin() {
+	if s.exePath == "" {
+		s.pendingToast = "无法定位当前程序路径"
+		return
+	}
+	waitArg := fmt.Sprintf("-wait-pid %d", os.Getpid())
+	if err := winapi.RelaunchElevated(s.exePath, waitArg); err != nil {
+		s.pendingToast = fmt.Sprintf("提权启动已取消或失败: %v", err)
+		return
+	}
+	s.RequestQuit()
+}
+
+func (s *Shell) hasOpenWindow() bool {
+	s.mu.Lock()
+	ok := s.win != nil
+	s.mu.Unlock()
+	return ok
+}
+
+func (s *Shell) OpenOrFocusConsole() {
+	s.mu.Lock()
+	existing := s.win
+	s.mu.Unlock()
+
+	if existing != nil {
+		s.refreshTelemetry(s.activeTab == 1)
+		if s.activeTab == 2 {
+			s.refreshRuleMatchCache()
+		}
+		existing.Show()
+		existing.Focus()
+		existing.Invalidate()
+		return
+	}
+
+	s.autostartEnabled = winapi.IsAutostartTaskRegistered()
+	s.refreshTelemetry(s.activeTab == 1)
+	if s.activeTab == 2 {
+		s.refreshRuleMatchCache()
+	}
+
+	win := mygo.NewWindow(mygo.WindowOptions{
+		Title:          "VeilMem",
+		Width:          980,
+		Height:         640,
+		MinWidth:       860,
+		MinHeight:      580,
+		TitleBarStyle:  mygo.TitleBarHidden,
+		TitleBarHeight: 40,
+		Vibrancy:       mygo.VibrancyWindow,
+		Content:        ui.View(s.view),
+	})
+	_ = win.SetIcon(RenderAppIconPNG())
+
+	s.mu.Lock()
+	s.win = win
+	s.mu.Unlock()
+
+	win.OnClosed(func() {
+		s.mu.Lock()
+		if s.win == win {
+			s.win = nil
+		}
+		s.mu.Unlock()
+
+		s.pendingToast = ""
+		s.allProcs = nil
+		s.filteredProcs = nil
+		s.runningProcSummary = nil
+		s.selectedProc = -1
+
+		time.AfterFunc(200*time.Millisecond, func() {
+			runtime.GC()
+			debug.FreeOSMemory()
+			winapi.OptimizeSelfResources()
+		})
+	})
+}
+
+func (s *Shell) closeConsoleToTray() {
+	s.mu.Lock()
+	w := s.win
+	s.mu.Unlock()
+	if w != nil {
+		w.Close()
+	}
+}
+
+func (s *Shell) invalidateWindow() {
+	s.mu.Lock()
+	w := s.win
+	s.mu.Unlock()
+	if w != nil {
+		w.Invalidate()
+	}
+}
+
+func (s *Shell) TriggerQuickReapAsync() {
+	s.runReapAsync(false, "", nil)
+}
+
+func (s *Shell) TriggerDeepCleanAsync() {
+	s.runReapAsync(true, "", nil)
+}
+
+func (s *Shell) TriggerSingleAreaCleanAsync(label string, areas config.CleanAreas) {
+	cp := areas
+	s.runReapAsync(false, label, &cp)
+}
+
+func (s *Shell) runReapAsync(deep bool, singleLabel string, singleAreas *config.CleanAreas) {
+	if !s.reapBusy.CompareAndSwap(false, true) {
+		return
+	}
+	go func() {
+		defer s.reapBusy.Store(false)
+		defer func() {
+			if r := recover(); r != nil {
+				s.logf("[PanicGuard] Reap(deep=%v, single=%q) panicked (%v):\n%s", deep, singleLabel, r, string(debug.Stack()))
+			}
+		}()
+
+		var rep *engine.ReapReport
+		var err error
+		if singleAreas != nil {
+			rep, err = s.gov.TriggerSingleAreaClean(singleLabel, *singleAreas)
+		} else if deep {
+			rep, err = s.gov.TriggerDeepClean()
+		} else {
+			rep, err = s.gov.TriggerManualReap()
+		}
+
+		mygo.RunOnMain(func() {
+			if s.explicitQuit.Load() {
+				return
+			}
+			s.refreshTelemetry(s.hasOpenWindow() && s.activeTab == 1)
+			if s.flyout != nil {
+				s.refreshFlyoutData()
+			}
+			s.updateTrayAppearance(true)
+			if err != nil {
+				s.notifyUser("VeilMem · 清理失败", fmt.Sprintf("清理失败: %v", err), false)
+			} else if rep != nil {
+				s.notifyUser("VeilMem · "+rep.DisplayLabel(), formatReapToast(rep), false)
+			}
+			s.invalidateWindow()
+			s.invalidateFlyout()
+		})
+	}()
+}
+
+func formatBytesMB(mb float64) string {
+	if mb >= 1024 || mb <= -1024 {
+		return fmt.Sprintf("%.2f GB", mb/1024.0)
+	}
+	return fmt.Sprintf("%.0f MB", mb)
+}
+
+func formatReapToast(rep *engine.ReapReport) string {
+	ms := float64(rep.TotalElapsed.Microseconds()) / 1000.0
+	parts := fmt.Sprintf("%s完成（耗时 %.0f 毫秒），内存占用 %d%% → %d%%",
+		rep.DisplayLabel(), ms, rep.MemLoadBefore, rep.MemLoadAfter)
+	if rep.FreedUsedMB >= 10 {
+		parts += fmt.Sprintf("，已释放 %s", formatBytesMB(rep.FreedUsedMB))
+	}
+	if rep.FreedFreeZeroMB >= 16 {
+		parts += fmt.Sprintf("，新增空闲 %s", formatBytesMB(rep.FreedFreeZeroMB))
+	}
+	if rep.CombinedMB >= 8 {
+		parts += fmt.Sprintf("，合并重复页 %s", formatBytesMB(rep.CombinedMB))
+	}
+	return parts
+}
+
+func formatCompactReapSummary(rep *engine.ReapReport) string {
+	ms := float64(rep.TotalElapsed.Microseconds()) / 1000.0
+	if rep.FreedUsedMB >= 10 {
+		return fmt.Sprintf("%s释放 %s，占用 %d%% → %d%%（%.0f ms）",
+			rep.DisplayLabel(), formatBytesMB(rep.FreedUsedMB), rep.MemLoadBefore, rep.MemLoadAfter, ms)
+	}
+	if rep.FreedFreeZeroMB >= 16 {
+		return fmt.Sprintf("%s新增空闲 %s（%.0f ms）",
+			rep.DisplayLabel(), formatBytesMB(rep.FreedFreeZeroMB), ms)
+	}
+	return fmt.Sprintf("%s已完成，当前占用 %d%%（%.0f ms）",
+		rep.DisplayLabel(), rep.MemLoadAfter, ms)
+}
+
+func (s *Shell) TriggerWSLReliefAsync() {
+	if !s.wslBusy.CompareAndSwap(false, true) {
+		return
+	}
+	var wslThresh float64
+	var onBat bool
+	mygo.RunOnMain(func() {
+		wslThresh = s.cfg.WSLThresholdMB
+		ps := s.gov.CurrentPowerState()
+		onBat = ps.OnBattery || ps.BatterySaverOn
+	})
+
+	go func() {
+		defer s.wslBusy.Store(false)
+		defer func() {
+			if r := recover(); r != nil {
+				s.logf("[PanicGuard] WSLRelief panicked (%v):\n%s", r, string(debug.Stack()))
+			}
+		}()
+		freedMB, executed, err := s.extGuard.ReliefWSL2Cache(s.snapshotter, nil, true, onBat, wslThresh)
+
+		mygo.RunOnMain(func() {
+			if s.explicitQuit.Load() {
+				return
+			}
+			s.refreshTelemetry(s.hasOpenWindow() && s.activeTab == 1)
+			s.updateTrayAppearance(true)
+			if err != nil {
+				s.notifyUser("VeilMem · WSL2", err.Error(), false)
+			} else if executed {
+				s.notifyUser("VeilMem · WSL2 内存释放", fmt.Sprintf("已释放 WSL2 内存约 %.0f MB", freedMB), false)
+			}
+			s.invalidateWindow()
+			s.invalidateFlyout()
+		})
+	}()
+}
+
+func (s *Shell) initSystemTray() {
+	ms, _ := winapi.QueryGlobalMemoryStatus()
+	ps := s.gov.CurrentPowerState()
+
+	tray, err := mygo.NewTray(mygo.TrayOptions{
+		ID:      "veilmem-main",
+		Icon:    RenderDynamicTrayPNGWithThresholds(true, int(ms.MemoryLoad), ps.OnBattery || ps.BatterySaverOn, s.cfg.TrayWarnPct, s.cfg.TrayDangerPct),
+		ToolTip: s.buildTrayTooltip(ms, ps),
+	})
+	if err != nil {
+		s.logf("[Tray] NewTray error: %v", err)
+		return
+	}
+	s.tray = tray
+
+	tray.OnClick(func() {
+		s.executeTrayAction(s.cfg.TrayLeftClickAction)
+	})
+
+	if uninstall, ok := winapi.InstallTrayMiddleClickHook(func() {
+		go func() {
+			mygo.RunOnMain(func() {
+				if s.explicitQuit.Load() {
+					return
+				}
+				s.executeTrayAction(s.cfg.TrayMiddleClickAction)
+			})
+		}()
+	}); ok {
+		s.uninstallTrayHook = uninstall
+	}
+
+	tray.OnRightClick(func() {
+		s.closeTrayFlyout()
+		s.refreshTelemetry(false)
+		menu := s.buildTrayContextMenu()
+		tray.SetMenu(menu)
+		tray.PopUpMenu()
+		tray.SetMenu(nil)
+	})
+
+	tray.OnAppearanceChange(func() {
+		s.updateTrayAppearance(true)
+	})
+}
+
+func (s *Shell) executeTrayAction(action string) {
+	switch action {
+	case config.TrayActionFlyout:
+		s.ToggleTrayFlyout()
+	case config.TrayActionWindow:
+		s.OpenOrFocusConsole()
+		s.closeTrayFlyout()
+	case config.TrayActionQuickClean:
+		s.TriggerQuickReapAsync()
+	case config.TrayActionDeepClean:
+		s.TriggerDeepCleanAsync()
+	case config.TrayActionTogglePause:
+		nowPaused := s.gov.TogglePauseFor(30 * time.Minute)
+		if nowPaused {
+			s.notifyUser("VeilMem", "已暂停自动优化 30 分钟", false)
+		} else {
+			s.notifyUser("VeilMem", "已恢复自动优化", false)
+		}
+		s.updateTrayAppearance(true)
+		s.invalidateWindow()
+		s.invalidateFlyout()
+	case config.TrayActionNone:
+	}
+}
+
+func (s *Shell) buildTrayContextMenu() *mygo.Menu {
+	paused, rem := s.gov.IsPaused()
+
+	pauseLabel := "暂停自动优化"
+	pauseIcon := icoPause
+	if paused {
+		pauseLabel = fmt.Sprintf("恢复自动优化（剩余 %d 分钟）", int(rem.Minutes())+1)
+		pauseIcon = icoPlay
+	}
+
+	applyMenuCfg := func(mut func(*config.Config), toast string, refreshTray bool) func(*mygo.MenuItem, *mygo.Window) {
+		return func(*mygo.MenuItem, *mygo.Window) {
+			mut(&s.cfg)
+			s.cfg.Normalize()
+			s.saveConfigOrToast()
+			s.gov.ApplyPolicy(s.cfg)
+			if refreshTray {
+				s.updateTrayAppearance(true)
+			}
+			if toast != "" {
+				s.notifyUser("VeilMem", toast, false)
+			}
+			s.invalidateWindow()
+			s.invalidateFlyout()
+		}
+	}
+
+	toggleArea := func(fn func(*config.CleanAreas)) func(*mygo.MenuItem, *mygo.Window) {
+		return applyMenuCfg(func(c *config.Config) { fn(&c.CleanAreas) }, "", false)
+	}
+
+	// Power & Eco Quick Custom Submenu
+	curOverlay := s.gov.CurrentOverlayMode()
+	setOverlayItem := func(label string, idx int) *mygo.MenuItem {
+		targetIdx := idx
+		lbl := label
+		return &mygo.MenuItem{
+			Label:   lbl,
+			Type:    mygo.MenuItemCheckbox,
+			Checked: curOverlay == targetIdx,
+			Click: func(*mygo.MenuItem, *mygo.Window) {
+				if err := s.gov.SetOverlayMode(targetIdx); err == nil {
+					s.overlayMode = targetIdx
+					s.invalidateWindow()
+					s.invalidateFlyout()
+				}
+			},
+		}
+	}
+
+	powerEcoSub := []*mygo.MenuItem{
+		setOverlayItem("系统电源模式：最佳能效", 0),
+		setOverlayItem("系统电源模式：平衡", 1),
+		setOverlayItem("系统电源模式：最佳性能", 2),
+		mygo.Separator(),
+		{
+			Label:   "后台节能强度：标准（低于正常）",
+			Type:    mygo.MenuItemCheckbox,
+			Checked: s.cfg.EcoPriorityClass == config.EcoPriorityBelowNormal,
+			Click:   applyMenuCfg(func(c *config.Config) { c.EcoPriorityClass = config.EcoPriorityBelowNormal }, "", false),
+		},
+		{
+			Label:   "后台节能强度：强力（低优先级）",
+			Type:    mygo.MenuItemCheckbox,
+			Checked: s.cfg.EcoPriorityClass == config.EcoPriorityIdle,
+			Click:   applyMenuCfg(func(c *config.Config) { c.EcoPriorityClass = config.EcoPriorityIdle }, "", false),
+		},
+		{
+			Label:   "插电时启用后台节能",
+			Type:    mygo.MenuItemCheckbox,
+			Checked: s.cfg.ACBackgroundEco,
+			Click:   applyMenuCfg(func(c *config.Config) { c.ACBackgroundEco = !c.ACBackgroundEco }, "", false),
+		},
+		{
+			Label:   "黑名单前台也保持节能",
+			Type:    mygo.MenuItemCheckbox,
+			Checked: s.cfg.BlacklistThrottleForeground,
+			Click:   applyMenuCfg(func(c *config.Config) { c.BlacklistThrottleForeground = !c.BlacklistThrottleForeground }, "", false),
+		},
+		{
+			Label:   "后台定时巡检",
+			Type:    mygo.MenuItemCheckbox,
+			Checked: s.cfg.HouseKeepingIntervalSec > 0,
+			Click: applyMenuCfg(func(c *config.Config) {
+				if c.HouseKeepingIntervalSec > 0 {
+					c.HouseKeepingIntervalSec = 0
+				} else {
+					c.HouseKeepingIntervalSec = 30
+				}
+			}, "", false),
+		},
+		mygo.Separator(),
+		{
+			Label:   "离电切为最佳能效",
+			Type:    mygo.MenuItemCheckbox,
+			Checked: s.cfg.AutoBatteryOverlay,
+			Click:   applyMenuCfg(func(c *config.Config) { c.AutoBatteryOverlay = !c.AutoBatteryOverlay }, "", false),
+		},
+		{
+			Label:   "离电关闭 CPU 睿频",
+			Type:    mygo.MenuItemCheckbox,
+			Checked: s.cfg.DisableCPUBoostOnDC,
+			Click:   applyMenuCfg(func(c *config.Config) { c.DisableCPUBoostOnDC = !c.DisableCPUBoostOnDC }, "", false),
+		},
+		{
+			Label:   "离电降为 60Hz 刷新率",
+			Type:    mygo.MenuItemCheckbox,
+			Checked: s.cfg.Auto60HzOnDC,
+			Click:   applyMenuCfg(func(c *config.Config) { c.Auto60HzOnDC = !c.Auto60HzOnDC }, "", false),
+		},
+		{
+			Label:   "息屏后前台应用切入节能",
+			Type:    mygo.MenuItemCheckbox,
+			Checked: s.cfg.ScreenOffHibernate,
+			Click:   applyMenuCfg(func(c *config.Config) { c.ScreenOffHibernate = !c.ScreenOffHibernate }, "", false),
+		},
+	}
+
+	// Auto Clean Policy Quick Custom Submenu
+	autoThresholdItem := func(label string, pct int) *mygo.MenuItem {
+		p := pct
+		return &mygo.MenuItem{
+			Label:   label,
+			Type:    mygo.MenuItemCheckbox,
+			Checked: s.cfg.AutoCleanAbovePct == p,
+			Click:   applyMenuCfg(func(c *config.Config) { c.AutoCleanAbovePct = p }, "", false),
+		}
+	}
+	autoIntervalItem := func(label string, mins int) *mygo.MenuItem {
+		m := mins
+		return &mygo.MenuItem{
+			Label:   label,
+			Type:    mygo.MenuItemCheckbox,
+			Checked: s.cfg.AutoCleanIntervalMin == m,
+			Click: applyMenuCfg(func(c *config.Config) {
+				c.AutoCleanIntervalMin = m
+				if m > 0 {
+					s.intervalMinEdit = fmt.Sprintf("%d", m)
+				}
+			}, "", false),
+		}
+	}
+
+	autoCleanSub := []*mygo.MenuItem{
+		autoThresholdItem("阈值自动清理：关闭", 0),
+		autoThresholdItem("阈值自动清理：≥ 75%", 75),
+		autoThresholdItem("阈值自动清理：≥ 82%", 82),
+		autoThresholdItem("阈值自动清理：≥ 85%", 85),
+		autoThresholdItem("阈值自动清理：≥ 90%", 90),
+	}
+	if pct := s.cfg.AutoCleanAbovePct; pct >= 60 && pct != 75 && pct != 82 && pct != 85 && pct != 90 {
+		autoCleanSub = append(autoCleanSub, autoThresholdItem(fmt.Sprintf("阈值自动清理：≥ %d%%（自定义）", pct), pct))
+	}
+	autoCleanSub = append(autoCleanSub,
+		mygo.Separator(),
+		autoIntervalItem("定时清理：关闭", 0),
+		autoIntervalItem("定时清理：每 15 分钟", 15),
+		autoIntervalItem("定时清理：每 30 分钟", 30),
+		autoIntervalItem("定时清理：每 60 分钟", 60),
+		autoIntervalItem("定时清理：每 120 分钟", 120),
+	)
+	if mins := s.cfg.AutoCleanIntervalMin; mins > 0 && mins != 15 && mins != 30 && mins != 60 && mins != 120 {
+		autoCleanSub = append(autoCleanSub, autoIntervalItem(fmt.Sprintf("定时清理：每 %d 分钟（自定义）", mins), mins))
+	}
+	autoCleanSub = append(autoCleanSub,
+		mygo.Separator(),
+		&mygo.MenuItem{
+			Label:   "缓存膨胀自动释放 (ISLC)",
+			Type:    mygo.MenuItemCheckbox,
+			Checked: s.cfg.EnableISLCGuard,
+			Click:   applyMenuCfg(func(c *config.Config) { c.EnableISLCGuard = !c.EnableISLCGuard }, "", false),
+		},
+		&mygo.MenuItem{
+			Label:   "自动释放 WSL2 内存",
+			Type:    mygo.MenuItemCheckbox,
+			Checked: s.cfg.AutoCleanWSL,
+			Click:   applyMenuCfg(func(c *config.Config) { c.AutoCleanWSL = !c.AutoCleanWSL }, "", false),
+		},
+	)
+
+	// Tray Refresh & Notification Quick Custom Submenu
+	trayRefreshItem := func(label string, sec int) *mygo.MenuItem {
+		v := sec
+		return &mygo.MenuItem{
+			Label:   label,
+			Type:    mygo.MenuItemCheckbox,
+			Checked: s.cfg.TrayRefreshSeconds == v,
+			Click:   applyMenuCfg(func(c *config.Config) { c.TrayRefreshSeconds = v }, "", true),
+		}
+	}
+	trayPrefSub := []*mygo.MenuItem{
+		trayRefreshItem("托盘刷新：1 秒（实时）", 1),
+		trayRefreshItem("托盘刷新：2 秒（推荐）", 2),
+		trayRefreshItem("托盘刷新：5 秒", 5),
+		trayRefreshItem("托盘刷新：10 秒（低功耗）", 10),
+	}
+	if sec := s.cfg.TrayRefreshSeconds; sec != 1 && sec != 2 && sec != 5 && sec != 10 {
+		trayPrefSub = append(trayPrefSub, trayRefreshItem(fmt.Sprintf("托盘刷新：%d 秒（自定义）", sec), sec))
+	}
+	trayPrefSub = append(trayPrefSub,
+		mygo.Separator(),
+		&mygo.MenuItem{
+			Label:   "手动清理推送系统通知",
+			Type:    mygo.MenuItemCheckbox,
+			Checked: s.cfg.NotifyOnManualClean,
+			Click:   applyMenuCfg(func(c *config.Config) { c.NotifyOnManualClean = !c.NotifyOnManualClean }, "", false),
+		},
+		&mygo.MenuItem{
+			Label:   "自动清理推送系统通知",
+			Type:    mygo.MenuItemCheckbox,
+			Checked: s.cfg.NotifyOnAutoClean,
+			Click:   applyMenuCfg(func(c *config.Config) { c.NotifyOnAutoClean = !c.NotifyOnAutoClean }, "", false),
+		},
+		&mygo.MenuItem{
+			Label:   "通知静音（无提示音）",
+			Type:    mygo.MenuItemCheckbox,
+			Checked: s.cfg.NotifySilent,
+			Click:   applyMenuCfg(func(c *config.Config) { c.NotifySilent = !c.NotifySilent }, "", false),
+		},
+	)
+
+	areasSub := []*mygo.MenuItem{
+		{
+			Label:   "后台进程工作集",
+			Type:    mygo.MenuItemCheckbox,
+			Checked: s.cfg.CleanAreas.WorkingSets,
+			Click:   toggleArea(func(a *config.CleanAreas) { a.WorkingSets = !a.WorkingSets }),
+		},
+		{
+			Label:   "系统工作集（内核）",
+			Type:    mygo.MenuItemCheckbox,
+			Checked: s.cfg.CleanAreas.SystemWorkingSet,
+			Click:   toggleArea(func(a *config.CleanAreas) { a.SystemWorkingSet = !a.SystemWorkingSet }),
+		},
+		{
+			Label:   "系统文件缓存",
+			Type:    mygo.MenuItemCheckbox,
+			Checked: s.cfg.CleanAreas.SystemFileCache,
+			Click:   toggleArea(func(a *config.CleanAreas) { a.SystemFileCache = !a.SystemFileCache }),
+		},
+		{
+			Label:   "修改的文件缓存（刷盘）",
+			Type:    mygo.MenuItemCheckbox,
+			Checked: s.cfg.CleanAreas.ModifiedFileCache,
+			Click:   toggleArea(func(a *config.CleanAreas) { a.ModifiedFileCache = !a.ModifiedFileCache }),
+		},
+		{
+			Label:   "低优系统缓存 (P0/P1)",
+			Type:    mygo.MenuItemCheckbox,
+			Checked: s.cfg.CleanAreas.StandbyLow,
+			Click:   toggleArea(func(a *config.CleanAreas) { a.StandbyLow = !a.StandbyLow }),
+		},
+		{
+			Label:   "全部待机缓存（强力）",
+			Type:    mygo.MenuItemCheckbox,
+			Checked: s.cfg.CleanAreas.StandbyAll,
+			Click:   toggleArea(func(a *config.CleanAreas) { a.StandbyAll = !a.StandbyAll }),
+		},
+		{
+			Label:   "待写入内存页",
+			Type:    mygo.MenuItemCheckbox,
+			Checked: s.cfg.CleanAreas.ModifiedList,
+			Click:   toggleArea(func(a *config.CleanAreas) { a.ModifiedList = !a.ModifiedList }),
+		},
+		{
+			Label:   "注册表缓存",
+			Type:    mygo.MenuItemCheckbox,
+			Checked: s.cfg.CleanAreas.RegistryCache,
+			Click:   toggleArea(func(a *config.CleanAreas) { a.RegistryCache = !a.RegistryCache }),
+		},
+		{
+			Label:   "合并重复内存页",
+			Type:    mygo.MenuItemCheckbox,
+			Checked: s.cfg.CleanAreas.CombinePages,
+			Click:   toggleArea(func(a *config.CleanAreas) { a.CombinePages = !a.CombinePages }),
+		},
+	}
+
+	singleItem := func(label string, areas config.CleanAreas) *mygo.MenuItem {
+		a := areas
+		l := label
+		return &mygo.MenuItem{
+			Label:    l,
+			Disabled: s.reapBusy.Load(),
+			Click: func(*mygo.MenuItem, *mygo.Window) {
+				s.TriggerSingleAreaCleanAsync(l, a)
+			},
+		}
+	}
+
+	singleAreaSub := []*mygo.MenuItem{
+		singleItem("仅清后台进程工作集", config.CleanAreas{WorkingSets: true}),
+		singleItem("仅清系统工作集 (内核)", config.CleanAreas{SystemWorkingSet: true}),
+		singleItem("仅清系统文件缓存", config.CleanAreas{SystemFileCache: true}),
+		singleItem("仅刷修改的文件缓存", config.CleanAreas{ModifiedFileCache: true}),
+		singleItem("仅清低优待机缓存 (P0/P1)", config.CleanAreas{StandbyLow: true}),
+		singleItem("仅清全部待机缓存", config.CleanAreas{StandbyAll: true}),
+		singleItem("仅刷待写入内存页", config.CleanAreas{ModifiedList: true}),
+		singleItem("仅清注册表缓存", config.CleanAreas{RegistryCache: true}),
+		singleItem("仅合并重复内存页", config.CleanAreas{CombinePages: true}),
+	}
+
+	items := []*mygo.MenuItem{
+		{
+			Label: "打开主窗口",
+			Icon:  menuIconFor(icoWindow),
+			Click: func(*mygo.MenuItem, *mygo.Window) {
+				s.OpenOrFocusConsole()
+			},
+		},
+		{
+			Label: "白名单 / 黑名单管理",
+			Icon:  menuIconFor(icoShield),
+			Click: func(*mygo.MenuItem, *mygo.Window) {
+				s.activeTab = 2
+				s.OpenOrFocusConsole()
+			},
+		},
+		{
+			Label: "实时活动日志",
+			Icon:  menuIconFor(icoFileText),
+			Click: func(*mygo.MenuItem, *mygo.Window) {
+				s.activeTab = 3
+				s.OpenOrFocusConsole()
+			},
+		},
+		mygo.Separator(),
+		{
+			Label:       "快速清理",
+			Icon:        menuIconFor(icoZap),
+			Accelerator: s.cfg.GlobalHotkey,
+			Disabled:    s.reapBusy.Load(),
+			Click: func(*mygo.MenuItem, *mygo.Window) {
+				s.TriggerQuickReapAsync()
+			},
+		},
+		{
+			Label:    "深度清理（全部 9 项）",
+			Icon:     menuIconFor(icoScissors),
+			Disabled: s.reapBusy.Load(),
+			Click: func(*mygo.MenuItem, *mygo.Window) {
+				s.TriggerDeepCleanAsync()
+			},
+		},
+		{
+			Label:   "单项立即清理",
+			Icon:    menuIconFor(icoMemory),
+			Submenu: singleAreaSub,
+		},
+		{
+			Label:   "快速清理项目",
+			Icon:    menuIconFor(icoSliders),
+			Submenu: areasSub,
+		},
+		mygo.Separator(),
+		{
+			Label:   "电源与节能",
+			Icon:    menuIconFor(icoBattery),
+			Submenu: powerEcoSub,
+		},
+		{
+			Label:   "自动清理策略",
+			Icon:    menuIconFor(icoClock),
+			Submenu: autoCleanSub,
+		},
+		{
+			Label:   "托盘与通知",
+			Icon:    menuIconFor(icoBell),
+			Submenu: trayPrefSub,
+		},
+	}
+
+	if s.wslAlive {
+		items = append(items, &mygo.MenuItem{
+			Label:    fmt.Sprintf("释放 WSL2 内存 (%.0f MB)", s.wslResidentMB),
+			Icon:     menuIconFor(icoTerminal),
+			Disabled: s.wslBusy.Load(),
+			Click: func(*mygo.MenuItem, *mygo.Window) {
+				s.TriggerWSLReliefAsync()
+			},
+		})
+	}
+
+	var pauseMenuItem *mygo.MenuItem
+	if paused {
+		pauseMenuItem = &mygo.MenuItem{
+			Label: pauseLabel,
+			Icon:  menuIconFor(pauseIcon),
+			Click: func(*mygo.MenuItem, *mygo.Window) {
+				s.gov.TogglePauseFor(30 * time.Minute)
+				s.notifyUser("VeilMem", "已恢复自动优化", false)
+				s.updateTrayAppearance(true)
+				s.invalidateWindow()
+				s.invalidateFlyout()
+			},
+		}
+	} else {
+		pauseForItem := func(label string, d time.Duration) *mygo.MenuItem {
+			dur := d
+			lbl := label
+			return &mygo.MenuItem{
+				Label: lbl,
+				Click: func(*mygo.MenuItem, *mygo.Window) {
+					s.gov.TogglePauseFor(dur)
+					s.notifyUser("VeilMem", "已"+lbl, false)
+					s.updateTrayAppearance(true)
+					s.invalidateWindow()
+					s.invalidateFlyout()
+				},
+			}
+		}
+		pauseMenuItem = &mygo.MenuItem{
+			Label: pauseLabel,
+			Icon:  menuIconFor(pauseIcon),
+			Submenu: []*mygo.MenuItem{
+				pauseForItem("暂停 15 分钟", 15*time.Minute),
+				pauseForItem("暂停 30 分钟", 30*time.Minute),
+				pauseForItem("暂停 1 小时", 60*time.Minute),
+				pauseForItem("暂停 2 小时", 120*time.Minute),
+				pauseForItem("暂停 4 小时", 240*time.Minute),
+			},
+		}
+	}
+
+	items = append(items,
+		mygo.Separator(),
+		pauseMenuItem,
+		mygo.Separator(),
+		&mygo.MenuItem{
+			Label: "退出 VeilMem",
+			Icon:  menuIconFor(icoPower),
+			Click: func(*mygo.MenuItem, *mygo.Window) {
+				s.RequestQuit()
+			},
+		},
+	)
+
+	return mygo.NewMenu(items)
+}
+
+func (s *Shell) updateTrayAppearance(force bool) {
+	if s.tray == nil {
+		return
+	}
+	ps := s.gov.CurrentPowerState()
+	if !force && ps.DisplayState == winapi.DisplayStateOff {
+		return
+	}
+
+	ms, err := winapi.QueryGlobalMemoryStatus()
+	if err != nil {
+		return
+	}
+	onBat := ps.OnBattery || ps.BatterySaverOn
+	pct := int(ms.MemoryLoad)
+	if pct > 99 {
+		pct = 99
+	}
+
+	if !force &&
+		pct == s.lastTrayPct &&
+		onBat == s.lastTrayBat &&
+		s.cfg.TrayWarnPct == s.lastTrayWarn &&
+		s.cfg.TrayDangerPct == s.lastTrayDanger {
+		return
+	}
+	s.lastTrayPct = pct
+	s.lastTrayBat = onBat
+	s.lastTrayWarn = s.cfg.TrayWarnPct
+	s.lastTrayDanger = s.cfg.TrayDangerPct
+
+	dark := s.tray.Dark()
+	_ = s.tray.SetIcon(RenderDynamicTrayPNGWithThresholds(dark, pct, onBat, s.cfg.TrayWarnPct, s.cfg.TrayDangerPct), false)
+	s.tray.SetToolTip(s.buildTrayTooltip(ms, ps))
+}
+
+func (s *Shell) buildTrayTooltip(ms winapi.MemoryStatusEx, ps winapi.PowerStateSnapshot) string {
+	availGB := float64(ms.AvailPhys) / (1024 * 1024 * 1024)
+	commitPct := 0
+	if ms.TotalPageFile > 0 && ms.TotalPageFile >= ms.AvailPageFile {
+		commitPct = int(((ms.TotalPageFile - ms.AvailPageFile) * 100) / ms.TotalPageFile)
+	}
+	mode := "接通电源"
+	if ps.OnBattery || ps.BatterySaverOn {
+		if ps.DischargeWatts > 0.1 {
+			mode = fmt.Sprintf("电池 %.1fW", ps.DischargeWatts)
+		} else {
+			mode = "电池省电"
+		}
+	}
+	if paused, _ := s.gov.IsPaused(); paused {
+		mode += "（已暂停）"
+	}
+	return fmt.Sprintf("VeilMem：内存 %d%%，已提交 %d%%，可用 %.1f GB（%s）",
+		ms.MemoryLoad, commitPct, availGB, mode)
+}
+
+func (s *Shell) rebindGlobalHotkey(newKey string) {
+	newKey = strings.TrimSpace(newKey)
+	if s.activeHotkey != "" {
+		mygo.GlobalShortcut.Unregister(s.activeHotkey)
+		s.activeHotkey = ""
+	}
+	if newKey == "" {
+		return
+	}
+	if err := mygo.GlobalShortcut.Register(newKey, func() {
+		s.TriggerQuickReapAsync()
+	}); err != nil {
+		s.hotkeyErr = fmt.Sprintf("快捷键占用或无效: %v", err)
+	} else {
+		s.hotkeyErr = ""
+		s.activeHotkey = newKey
+	}
+}
+
+func (s *Shell) pushHistorySample() {
+	loadVal := uint8(min(100, int(s.memStatus.MemoryLoad)))
+	var p0Pct uint8
+	if s.memStatus.TotalPhys > 0 {
+		p0Bytes := uint64(s.memList.PageCountByPriority[0]) * 4096
+		p0Pct = uint8(min(100, int((p0Bytes*100)/s.memStatus.TotalPhys)))
+	}
+	s.loadHistory[s.historyHead] = loadVal
+	s.p0History[s.historyHead] = p0Pct
+	s.historyHead = (s.historyHead + 1) % historyRingLen
+	if s.historyCnt < historyRingLen {
+		s.historyCnt++
+	}
+}
+
+func (s *Shell) refreshTelemetry(withProcessList bool) {
+	s.lastUIRefresh = time.Now()
+	if ms, err := winapi.QueryGlobalMemoryStatus(); err == nil {
+		s.memStatus = ms
+	}
+	if ml, err := winapi.QueryMemoryListInfo(); err == nil {
+		s.memList = ml
+	}
+	if fc, err := winapi.QuerySystemFileCache(); err == nil {
+		s.fileCacheInfo = fc
+	}
+	s.powerSnap = s.gov.CurrentPowerState()
+	s.overlayMode = s.gov.CurrentOverlayMode()
+	s.displayHz = winapi.GetCurrentRefreshRateHz()
+	s.fullscreenActive = winapi.IsForegroundFullscreenApp()
+	s.dyedCount = s.ledger.DyedCount()
+	s.cappedCount = s.extGuard.ActiveCapCount()
+	s.sessionCleanCount, s.sessionFreedMB = s.gov.SessionStats()
+	s.lastReport = s.gov.LastReapReport()
+	s.pushHistorySample()
+
+	if withProcessList {
+		s.rebuildProcessRows()
+	} else if snap, err := s.snapshotter.Capture(false); err == nil {
+		s.wslAlive = snap.WSLRunning
+		s.wslResidentMB = float64(snap.WSLPrivateBytes) / (1024 * 1024)
+	}
+}
+
+func (s *Shell) rebuildProcessRows() {
+	if s.selectedProc >= 0 && s.selectedProc < len(s.filteredProcs) {
+		s.selectedKey = s.filteredProcs[s.selectedProc].Key
+	}
+
+	snap, err := s.snapshotter.Capture(true)
+	if err != nil {
+		return
+	}
+	s.wslAlive = snap.WSLRunning
+	s.wslResidentMB = float64(snap.WSLPrivateBytes) / (1024 * 1024)
+	s.dyedCount = s.ledger.DyedCount()
+	s.cappedCount = s.extGuard.ActiveCapCount()
+
+	rows := make([]procRowView, 0, len(snap.Procs))
+	for _, p := range snap.Procs {
+		if p.PrivateWSBytes < 4*1024*1024 && p.CommitBytes < 16*1024*1024 {
+			continue
+		}
+		privMB := float64(p.PrivateWSBytes) / (1024 * 1024)
+		commitMB := float64(p.CommitBytes) / (1024 * 1024)
+		dyed := s.ledger.IsDyed(p.Key)
+		capMB := s.extGuard.ActiveCapMB(p.Key)
+		statusKind := statusMonitor
+		status := "正常"
+
+		isSystemCore := p.ExemptReason == engine.ExemptSelfOrSystem
+		isCoreProtected := isSystemCore || p.ExemptReason == engine.ExemptMicroWhitelist
+		inCustomWhitelist := p.ExemptReason == engine.ExemptCustomWhitelist
+		isDynamicExempt := p.ExemptReason == engine.ExemptForegroundTree || p.ExemptReason == engine.ExemptActiveAudio
+		isWSL := p.LowerName == "vmmemwsl" || p.LowerName == "vmmemwsl.exe" || (p.LowerName == "vmmem" && snap.WSLRunning)
+
+		switch p.ExemptReason {
+		case engine.ExemptForegroundTree:
+			statusKind = statusForeground
+			status = "前台"
+		case engine.ExemptActiveAudio:
+			statusKind = statusAudio
+			status = "音频中"
+		case engine.ExemptCustomWhitelist:
+			statusKind = statusCustomWL
+			status = "白名单"
+		case engine.ExemptMicroWhitelist:
+			statusKind = statusCoreWL
+			status = "系统保护"
+		case engine.ExemptSelfOrSystem:
+			statusKind = statusSystem
+			status = "系统核心"
+		default:
+			if p.IsBlacklisted {
+				statusKind = statusBlacklisted
+				if dyed {
+					status = "黑名单（节能中）"
+				} else {
+					status = "黑名单"
+				}
+			} else if dyed {
+				statusKind = statusDyed
+				status = "已节能"
+			} else if s.reaper.IsInCooldown(p.Key) {
+				statusKind = statusCooldown
+				status = "暂缓"
+			}
+		}
+
+		capPct := 0
+		nearCap := false
+		if capMB > 0 {
+			capPct = int((commitMB * 100.0) / float64(capMB))
+			nearCap = engine.IsNearCap(p.CommitBytes, capMB)
+		}
+
+		rows = append(rows, procRowView{
+			Key:               p.Key,
+			Name:              p.Name,
+			LowerName:         p.LowerName,
+			PIDStr:            fmt.Sprintf("%d", p.Key.PID),
+			PrivWSMB:          privMB,
+			PrivWSStr:         fmt.Sprintf("%.1f MB", privMB),
+			CommitMB:          commitMB,
+			CommitStr:         fmt.Sprintf("%.0f MB", commitMB),
+			CPUPct:            p.CPUPercent,
+			CPUStr:            fmt.Sprintf("%.1f%%", p.CPUPercent),
+			StatusKind:        statusKind,
+			StatusText:        status,
+			MatchedRule:       p.MatchedRule,
+			CapMB:             capMB,
+			CapPct:            capPct,
+			NearCap:           nearCap,
+			IsDyed:            dyed,
+			IsSystemCore:      isSystemCore,
+			IsCoreProtected:   isCoreProtected,
+			IsDynamicExempt:   isDynamicExempt,
+			InCustomWhitelist: inCustomWhitelist,
+			InBlacklist:       p.IsBlacklisted,
+			IsWSL:             isWSL,
+		})
+	}
+
+	s.sortProcessRows(rows)
+	s.allProcs = rows
+	s.applyProcessFilter()
+}
+
+func (s *Shell) sortProcessRows(rows []procRowView) {
+	sort.Slice(rows, func(i, j int) bool {
+		switch s.sortMode {
+		case 1:
+			if rows[i].CommitMB != rows[j].CommitMB {
+				return rows[i].CommitMB > rows[j].CommitMB
+			}
+		case 2:
+			if rows[i].CPUPct != rows[j].CPUPct {
+				return rows[i].CPUPct > rows[j].CPUPct
+			}
+		case 3:
+			if rows[i].LowerName != rows[j].LowerName {
+				return rows[i].LowerName < rows[j].LowerName
+			}
+		}
+		if rows[i].PrivWSMB != rows[j].PrivWSMB {
+			return rows[i].PrivWSMB > rows[j].PrivWSMB
+		}
+		return rows[i].Key.PID < rows[j].Key.PID
+	})
+}
+
+func (s *Shell) applyProcessFilter() {
+	if s.selectedProc >= 0 && s.selectedProc < len(s.filteredProcs) {
+		s.selectedKey = s.filteredProcs[s.selectedProc].Key
+	}
+
+	q := strings.ToLower(strings.TrimSpace(s.filterQuery))
+	if q == "" && s.procFilterMode == 0 {
+		s.filteredProcs = s.allProcs
+	} else {
+		out := make([]procRowView, 0, len(s.allProcs))
+		for _, r := range s.allProcs {
+			switch s.procFilterMode {
+			case 1: // 已节能
+				if !r.IsDyed {
+					continue
+				}
+			case 2: // 白名单
+				if !r.InCustomWhitelist {
+					continue
+				}
+			case 3: // 黑名单
+				if !r.InBlacklist {
+					continue
+				}
+			case 4: // 已设限额
+				if r.CapMB <= 0 {
+					continue
+				}
+			case 5: // 可优化
+				if r.IsCoreProtected || r.InCustomWhitelist || r.IsDynamicExempt {
+					continue
+				}
+			}
+			if q != "" && !strings.Contains(r.LowerName, q) && !strings.Contains(r.PIDStr, q) && !strings.Contains(strings.ToLower(r.StatusText), q) {
+				continue
+			}
+			out = append(out, r)
+		}
+		s.filteredProcs = out
+	}
+
+	s.selectedProc = -1
+	if s.selectedKey.PID != 0 {
+		for idx, r := range s.filteredProcs {
+			if r.Key == s.selectedKey {
+				s.selectedProc = idx
+				break
+			}
+		}
+		if s.selectedProc < 0 {
+			s.selectedKey = engine.ProcKey{}
+		}
+	}
+}
+
+func (s *Shell) view(c *ui.Context) {
+	t := c.Theme()
+	if c.Vibrancy() {
+		c.Root().Background(ui.Transparent)
+	}
+
+	if s.selectedProc >= 0 && s.selectedProc < len(s.filteredProcs) {
+		s.selectedKey = s.filteredProcs[s.selectedProc].Key
+	}
+
+	if s.queuedRowAction.kind != rowActionNone {
+		act := s.queuedRowAction
+		s.queuedRowAction = pendingRowAction{}
+		s.executeRowAction(act)
+	}
+
+	if s.pendingToast != "" {
+		c.Toast(s.pendingToast)
+		s.pendingToast = ""
+	}
+
+	onBat := s.powerSnap.OnBattery || s.powerSnap.BatterySaverOn
+	refreshInterval := 1500 * time.Millisecond
+	if onBat {
+		refreshInterval = 4000 * time.Millisecond
+	}
+
+	// Zero-FPS freeze while monitor is off: wake up automatically via handleDisplayTransition when lit.
+	if s.powerSnap.DisplayState != winapi.DisplayStateOff {
+		elapsed := time.Since(s.lastUIRefresh)
+		if elapsed >= refreshInterval {
+			s.refreshTelemetry(s.activeTab == 1)
+			if s.activeTab == 2 && len(s.runningProcSummary) == 0 {
+				s.refreshRuleMatchCache()
+			}
+			s.updateTrayAppearance(false)
+			c.After(refreshInterval)
+		} else {
+			c.After(refreshInterval - elapsed)
+		}
+	}
+
+	tb := c.TitleBar()
+	headerH := tb.Height
+	if headerH < 40 {
+		headerH = 40
+	}
+
+	root := ui.Row(c).Fill()
+	if !c.Vibrancy() {
+		root.Background(t.Background)
+	}
+
+	root.Children(func() {
+		// Left Fluent Navigation Rail (lets native Windows 11 Mica shine through cleanly)
+		ui.Column(c).Width(204).Shrink(0).FillHeight().Padding(0, 10, 14, 10).Children(func() {
+			// Brand title strip (draggable)
+			ui.Row(c).Height(headerH).Shrink(0).Padding(0, 8).AlignItems(ui.Center).Gap(8).DragWindow().Children(func() {
+				ui.Icon(c, icoBrand).Size(20, 20).TextColor(t.Accent)
+				ui.Text(c, "VeilMem").FontSize(15).Bold()
+				ui.Text(c, AppVersion).FontSize(11).TextColor(t.TextMuted)
+			})
+
+			ui.Box(c).Height(6).Shrink(0)
+
+			// Primary Navigation Items
+			ui.Column(c).Gap(3).Children(func() {
+				s.renderNavItem(c, 0, icoGauge, "概览", "")
+				dyedTag := ""
+				if s.dyedCount > 0 {
+					dyedTag = fmt.Sprintf("%d", s.dyedCount)
+				}
+				s.renderNavItem(c, 1, icoLayers, "进程", dyedTag)
+				ruleBadge := ""
+				if n := len(s.cfg.WhitelistRules) + len(s.cfg.BlacklistRules); n > 0 {
+					ruleBadge = fmt.Sprintf("%d", n)
+				}
+				s.renderNavItem(c, 2, icoShield, "名单", ruleBadge)
+				s.renderNavItem(c, 3, icoFileText, "日志", "")
+				s.renderNavItem(c, 4, icoSliders, "设置", "")
+			})
+
+			ui.Spacer(c)
+
+			// Power & Pause Status Card pinned to bottom of sidebar
+			paused, rem := s.gov.IsPaused()
+			ui.Column(c).Padding(11, 12).Gap(8).Radius(10).Background(cardBg(t)).Border(1, t.Border).Children(func() {
+				modeIcon := icoPlug
+				modeTone := t.Accent
+				modeTitle := "接通电源"
+				modeSub := ""
+				if s.displayHz > 0 {
+					modeSub = fmt.Sprintf("%d Hz", s.displayHz)
+				}
+
+				if paused {
+					modeIcon = icoPause
+					modeTone = t.Warning
+					modeTitle = "已暂停"
+					modeSub = fmt.Sprintf("剩余 %d 分钟", int(rem.Minutes())+1)
+				} else if onBat {
+					modeIcon = icoBattery
+					modeTone = t.Success
+					if s.powerSnap.BatteryPercent >= 0 {
+						modeTitle = fmt.Sprintf("电池 %d%%", s.powerSnap.BatteryPercent)
+					} else {
+						modeTitle = "电池供电"
+					}
+					if s.powerSnap.DischargeWatts > 0.1 {
+						modeSub = fmt.Sprintf("%.1f W", s.powerSnap.DischargeWatts)
+						if s.powerSnap.EstimatedMinutes > 0 {
+							modeSub += fmt.Sprintf("，余 %dh%02dm", s.powerSnap.EstimatedMinutes/60, s.powerSnap.EstimatedMinutes%60)
+						}
+					}
+				}
+
+				ui.Row(c).AlignItems(ui.Center).Gap(8).Children(func() {
+					ui.Box(c).Size(28, 28).Radius(7).Background(modeTone.Alpha(0.14)).Center().Children(func() {
+						ui.Icon(c, modeIcon).Size(15, 15).TextColor(modeTone)
+					})
+					ui.Column(c).Grow(1).MinWidth(0).Gap(1).Children(func() {
+						ui.Text(c, modeTitle).FontSize(12.5).FontWeight(600).SingleLine()
+						if modeSub != "" {
+							ui.Text(c, modeSub).FontSize(11).TextColor(t.TextMuted).SingleLine()
+						}
+					})
+				})
+
+				if paused {
+					if iconLabelButton(c, icoPlay, "恢复运行", false).FillWidth().Justify(ui.Center).Clicked() {
+						s.gov.TogglePauseFor(30 * time.Minute)
+						c.Toast("已恢复自动优化")
+					}
+				} else {
+					ui.PopoverMenuButton(c, "暂停优化", func(m *ui.Menu) {
+						durations := []struct {
+							label string
+							dur   time.Duration
+						}{
+							{"暂停 15 分钟", 15 * time.Minute},
+							{"暂停 30 分钟", 30 * time.Minute},
+							{"暂停 1 小时", 60 * time.Minute},
+							{"暂停 2 小时", 120 * time.Minute},
+							{"暂停 4 小时", 240 * time.Minute},
+						}
+						for _, opt := range durations {
+							o := opt
+							if m.Item(o.label).Chosen() {
+								s.gov.TogglePauseFor(o.dur)
+								s.updateTrayAppearance(true)
+								c.Toast("已" + o.label)
+							}
+						}
+					}, ui.PopoverMenuButtonOptions{
+						At:   ui.AnchorTopStart,
+						Self: ui.AnchorBottomStart,
+					}).FillWidth()
+				}
+			})
+
+			ui.Box(c).Height(8).Shrink(0)
+
+			// Global Clean CTAs
+			busy := s.reapBusy.Load()
+			reapLabel := "快速清理"
+			if busy {
+				reapLabel = "清理中..."
+			}
+			ui.Column(c).Gap(6).Children(func() {
+				if primaryIconButton(c, icoZap, reapLabel, busy).
+					FillWidth().
+					Tooltip(fmt.Sprintf("快速清理 (%s)", s.cfg.GlobalHotkey)).
+					Clicked() {
+					s.TriggerQuickReapAsync()
+				}
+				if iconLabelButton(c, icoScissors, "深度清理", busy).
+					FillWidth().
+					Justify(ui.Center).
+					Tooltip("清理全部 9 项系统内存与缓存（含文件刷盘）").
+					Clicked() {
+					s.TriggerDeepCleanAsync()
+				}
+			})
+		})
+
+		// Vertical hairline divider between sidebar and workspace
+		ui.Box(c).Width(1).FillHeight().Shrink(0).Background(t.Border.Alpha(0.75))
+
+		// Right Main Content Pane
+		paneBg := t.Background.Alpha(0.58)
+		if t.Dark {
+			paneBg = t.Background.Alpha(0.42)
+		}
+		ui.Column(c).Grow(1).MinWidth(0).FillHeight().Background(paneBg).Children(func() {
+			// Top draggable page header (reserves native Windows caption button inset on the right)
+			rightPad := tb.Right + 16
+			if rightPad < 148 {
+				rightPad = 148
+			}
+			ui.Row(c).Height(headerH).Shrink(0).Padding(0, rightPad, 0, 20).AlignItems(ui.Center).Gap(10).Children(func() {
+				ui.Row(c).Grow(1).FillHeight().AlignItems(ui.Center).Gap(10).DragWindow().Children(func() {
+					pageTitle := "概览"
+					switch s.activeTab {
+					case 1:
+						pageTitle = "进程"
+					case 2:
+						pageTitle = "名单管理"
+					case 3:
+						pageTitle = "活动日志"
+					case 4:
+						pageTitle = "设置"
+					}
+					ui.Text(c, pageTitle).FontSize(14.5).FontWeight(600).SingleLine()
+
+					ui.Spacer(c)
+
+					if s.fullscreenActive {
+						statusPill(c, icoGamepad, "全屏中", t.Accent)
+					}
+					if s.wslAlive {
+						statusPill(c, icoTerminal, fmt.Sprintf("WSL2 %.0f MB", s.wslResidentMB), t.TextMuted)
+					}
+				})
+				if s.activeTab == 0 {
+					policyAnchor := iconLabelButton(c, icoSliders, "快捷策略", false).Padding(4, 10)
+					if policyAnchor.Clicked() {
+						s.quickPolicyOpen = !s.quickPolicyOpen
+					}
+					ui.Popover(c, policyAnchor, &s.quickPolicyOpen, func() {
+						s.renderQuickPolicyPopover(c)
+					})
+				}
+			})
+
+			// Non-elevated inline notice banner
+			if !s.isElevated {
+				ui.Row(c).Shrink(0).Margin(0, 18, 10, 18).Padding(8, 12).Gap(10).AlignItems(ui.Center).
+					Radius(8).Background(t.Warning.Alpha(0.12)).Border(1, t.Warning.Alpha(0.32)).Children(func() {
+					ui.Icon(c, icoAlert).Size(15, 15).TextColor(t.Warning)
+					ui.Text(c, "需要管理员权限以启用完整清理与开机自启").
+						FontSize(12).TextColor(t.Text).Grow(1).Shrink(1).SingleLine()
+					if iconLabelButton(c, icoShield, "管理员重启", false).Clicked() {
+						s.RelaunchAsAdmin()
+					}
+				})
+			}
+
+			// Active page content
+			ui.Column(c).Grow(1).MinHeight(0).Padding(4, 18, 16, 18).Gap(12).Children(func() {
+				switch s.activeTab {
+				case 0:
+					s.renderOverviewTab(c)
+				case 1:
+					s.renderProcessTab(c)
+				case 2:
+					s.renderRulesTab(c)
+				case 3:
+					s.renderLogTab(c)
+				case 4:
+					s.renderSettingsTab(c)
+				}
+			})
+		})
+	})
+}
+
+func (s *Shell) renderNavItem(c *ui.Context, tabIdx int, icon *ui.SVG, label string, countBadge string) {
+	t := c.Theme()
+	active := s.activeTab == tabIdx
+
+	btn := ui.ButtonBase(c).
+		FillWidth().
+		Height(36).
+		Padding(0, 10, 0, 8).
+		Radius(8).
+		AlignItems(ui.Center).
+		Justify(ui.Start).
+		Gap(10)
+
+	if active {
+		btn.Background(cardBg(t)).Border(1, t.Border.Alpha(0.8))
+	} else if btn.Pressed() {
+		btn.Background(t.SurfacePressed.Alpha(0.65))
+	} else if btn.Hovered() {
+		btn.Background(t.SurfaceHover.Alpha(0.55))
+	}
+
+	btn.Children(func() {
+		indCol := ui.Transparent
+		if active {
+			indCol = t.Accent
+		}
+		ui.Box(c).Width(3).Height(16).Radius(2).Shrink(0).Background(indCol)
+
+		icCol := t.TextMuted
+		txtCol := t.TextMuted
+		if active {
+			icCol = t.Accent
+			txtCol = t.Text
+		}
+		ui.Icon(c, icon).Size(16, 16).TextColor(icCol)
+		lbl := ui.Text(c, label).FontSize(13).TextColor(txtCol).SingleLine()
+		if active {
+			lbl.FontWeight(600)
+		}
+
+		ui.Spacer(c)
+
+		if countBadge != "" {
+			ui.Box(c).Padding(1, 6).Radius(999).Background(t.Accent.Alpha(0.14)).Children(func() {
+				ui.Text(c, countBadge).FontSize(11).FontWeight(600).TextColor(t.Accent).SingleLine()
+			})
+		}
+	})
+
+	if btn.Clicked() && s.activeTab != tabIdx {
+		s.activeTab = tabIdx
+		if tabIdx == 1 {
+			s.rebuildProcessRows()
+		} else if tabIdx == 2 {
+			s.refreshRuleMatchCache()
+		}
+	}
+}
+
+func (s *Shell) logf(format string, args ...any) {
+	if s.logger != nil {
+		s.logger.Printf(format, args...)
+	}
+}

@@ -1,0 +1,19 @@
+# Compiled binaries & build intermediates
+*.exe
+*.dll
+*.so
+*.dylib
+*.res
+*.test
+*.out
+coverage.*
+
+# Local runtime state & logs
+config.json
+*.log
+
+# Editor & OS metadata
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
