@@ -20,6 +20,7 @@ const (
 	JobAssignProcessAccess          uint32 = ProcessSetQuota | ProcessTerminate | ProcessQueryLimitedInformation
 	JobObjectExtendedLimitInfoClass uint32 = 9
 	JobObjectLimitProcessMemory     uint32 = 0x00000100
+	JobObjectLimitSilentBreakawayOK uint32 = 0x00001000
 )
 
 // JobObjectBasicLimitInformation matches x64 JOBOBJECT_BASIC_LIMIT_INFORMATION (64 bytes).
@@ -75,7 +76,7 @@ func CreateAnonymousJobObject() (uintptr, error) {
 func SetJobProcessMemoryLimit(hJob uintptr, maxBytes uintptr) error {
 	var info JobObjectExtendedLimitInformation
 	if maxBytes > 0 {
-		info.BasicLimitInformation.LimitFlags = JobObjectLimitProcessMemory
+		info.BasicLimitInformation.LimitFlags = JobObjectLimitProcessMemory | JobObjectLimitSilentBreakawayOK
 		info.ProcessMemoryLimit = maxBytes
 	} else {
 		info.BasicLimitInformation.LimitFlags = 0

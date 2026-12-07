@@ -5,6 +5,7 @@ package winapi
 import (
 	"fmt"
 	"os"
+	"runtime"
 	"strings"
 	"sync"
 	"syscall"
@@ -41,6 +42,9 @@ var (
 	procWaitForMultipleObjects     = modKernel32.NewProc("WaitForMultipleObjects")
 	procHeapSetInformation         = modKernel32.NewProc("HeapSetInformation")
 	procAttachConsole              = modKernel32.NewProc("AttachConsole")
+	procAllocConsole               = modKernel32.NewProc("AllocConsole")
+	procGetConsoleWindow           = modKernel32.NewProc("GetConsoleWindow")
+	procCreateMutexW               = modKernel32.NewProc("CreateMutexW")
 	procGetForegroundWindow        = modUser32.NewProc("GetForegroundWindow")
 	procGetWindowThreadProcessId   = modUser32.NewProc("GetWindowThreadProcessId")
 	procEnumChildWindows           = modUser32.NewProc("EnumChildWindows")
@@ -312,18 +316,14 @@ func isInvalidStdHandle(h syscall.Handle) bool {
 	return h == 0 || h == syscall.InvalidHandle
 }
 
-// AttachParentConsole attaches a windowsgui process to its parent terminal AND rebinds
-// Go's os.Stdout / os.Stderr / os.Stdin when they were uninitialized (preserving pipes/redirects).
-func AttachParentConsole() bool {
-	outBefore, _ := syscall.GetStdHandle(syscall.STD_OUTPUT_HANDLE)
-	errBefore, _ := syscall.GetStdHandle(syscall.STD_ERROR_HANDLE)
-	inBefore, _ := syscall.GetStdHandle(syscall.STD_INPUT_HANDLE)
+func getStdHandles() (outH, errH, inH syscall.Handle) {
+	outH, _ = syscall.GetStdHandle(syscall.STD_OUTPUT_HANDLE)
+	errH, _ = syscall.GetStdHandle(syscall.STD_ERROR_HANDLE)
+	inH, _ = syscall.GetStdHandle(syscall.STD_INPUT_HANDLE)
+	return outH, errH, inH
+}
 
-	r1, _, _ := procAttachConsole.Call(AttachParentProcess)
-	if r1 == 0 {
-		return false
-	}
-
+func rebindConsoleStdHandles(outBefore, errBefore, inBefore syscall.Handle) {
 	if isInvalidStdHandle(outBefore) {
 		if f, err := os.OpenFile("CONOUT$", os.O_WRONLY, 0); err == nil {
 			os.Stdout = f
@@ -345,7 +345,62 @@ func AttachParentConsole() bool {
 			os.Stdin = os.NewFile(uintptr(h), "/dev/stdin")
 		}
 	}
+}
+
+// AttachParentConsole attaches a windowsgui process to its parent terminal AND rebinds
+// Go's os.Stdout / os.Stderr / os.Stdin when they were uninitialized (preserving pipes/redirects).
+func AttachParentConsole() bool {
+	outBefore, errBefore, inBefore := getStdHandles()
+
+	r1, _, _ := procAttachConsole.Call(AttachParentProcess)
+	if r1 == 0 {
+		return false
+	}
+
+	rebindConsoleStdHandles(outBefore, errBefore, inBefore)
 	return true
+}
+
+func ensureConsoleWith(
+	hasConsoleWindow func() bool,
+	attachParent func() bool,
+	allocConsole func() bool,
+	stdHandles func() (outH, errH, inH syscall.Handle),
+	rebind func(outBefore, errBefore, inBefore syscall.Handle),
+) bool {
+	if hasConsoleWindow() {
+		return true
+	}
+	if attachParent() {
+		return true
+	}
+	outH, errH, inH := stdHandles()
+	if !isInvalidStdHandle(outH) || !isInvalidStdHandle(errH) || !isInvalidStdHandle(inH) {
+		return false
+	}
+	if !allocConsole() {
+		return false
+	}
+	rebind(outH, errH, inH)
+	return true
+}
+
+// EnsureConsole ensures an interactive console exists when running headless without a parent
+// console or redirected stdio pipes, allocating a new console and rebinding Go stdio streams.
+func EnsureConsole() bool {
+	return ensureConsoleWith(
+		func() bool {
+			hwnd, _, _ := procGetConsoleWindow.Call()
+			return hwnd != 0
+		},
+		AttachParentConsole,
+		func() bool {
+			r1, _, _ := procAllocConsole.Call()
+			return r1 != 0
+		},
+		getStdHandles,
+		rebindConsoleStdHandles,
+	)
 }
 
 // WaitForPIDExit blocks until target PID terminates (or timeoutMs elapses).
@@ -604,11 +659,8 @@ func QueryGlobalMemoryStatus() (MemoryStatusEx, error) {
 }
 
 func VerifyProcessCreateTime(hProcess uintptr, expectedCreateTime int64) bool {
-	if hProcess == 0 {
+	if hProcess == 0 || expectedCreateTime <= 0 {
 		return false
-	}
-	if expectedCreateTime == 0 {
-		return true
 	}
 	var creation, exit, kernel, user int64
 	r1, _, _ := procGetProcessTimes.Call(
@@ -659,9 +711,37 @@ func OpenVerifiedQuotaProcess(pid uint32, expectedCreateTime int64) (uintptr, er
 }
 
 func CloseHandle(h uintptr) {
-	if h != 0 {
+	if h != 0 && h != invalidHandleValue {
 		_, _, _ = procCloseHandle.Call(h)
 	}
+}
+
+// TryAcquireInstanceMutex creates or opens a named Win32 mutex for mutual exclusion between
+// GUI and headless instances. If the mutex already exists, the opened handle is closed before
+// returning an error wrapping syscall.ERROR_ALREADY_EXISTS so no handle is leaked.
+func TryAcquireInstanceMutex(name string) (uintptr, error) {
+	if strings.TrimSpace(name) == "" {
+		return 0, fmt.Errorf("instance mutex name must not be empty")
+	}
+	namePtr, err := syscall.UTF16PtrFromString(name)
+	if err != nil {
+		return 0, err
+	}
+	h, _, lastErr := procCreateMutexW.Call(0, 0, uintptr(unsafe.Pointer(namePtr)))
+	runtime.KeepAlive(namePtr)
+	if h == 0 {
+		return 0, fmt.Errorf("CreateMutexW(%q) failed: %w", name, lastErr)
+	}
+	if lastErr == syscall.ERROR_ALREADY_EXISTS {
+		CloseHandle(h)
+		return 0, fmt.Errorf("instance mutex %q already exists: %w", name, lastErr)
+	}
+	return h, nil
+}
+
+// ReleaseHandle closes a Win32 handle such as one returned by TryAcquireInstanceMutex.
+func ReleaseHandle(h uintptr) {
+	CloseHandle(h)
 }
 
 func GetProcessPriorityClass(hProcess uintptr) uint32 {

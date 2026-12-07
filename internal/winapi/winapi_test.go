@@ -3,7 +3,12 @@
 package winapi
 
 import (
+	"errors"
+	"fmt"
+	"os"
 	"runtime"
+	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -163,4 +168,542 @@ func TestWorkingSetQuotaHardCapAndRestore(t *testing.T) {
 	if origFlags&QuotaLimitsHardWSMaxEnable == 0 && restoredFlags&QuotaLimitsHardWSMaxEnable != 0 {
 		t.Fatalf("expected HARDWS_MAX_ENABLE cleared on restore, flags=0x%X", restoredFlags)
 	}
+}
+
+func TestVerifyProcessCreateTimeRejectsZeroAndNegative(t *testing.T) {
+	hSelf, _, _ := procGetCurrentProcess.Call()
+	if hSelf == 0 {
+		t.Fatal("GetCurrentProcess returned 0")
+	}
+
+	if VerifyProcessCreateTime(0, 12345) {
+		t.Fatal("VerifyProcessCreateTime(0, 12345) = true, want false")
+	}
+	if VerifyProcessCreateTime(hSelf, 0) {
+		t.Fatal("VerifyProcessCreateTime(hSelf, 0) = true, want false")
+	}
+	if VerifyProcessCreateTime(hSelf, -1) {
+		t.Fatal("VerifyProcessCreateTime(hSelf, -1) = true, want false")
+	}
+
+	pid := uint32(os.Getpid())
+	if h, err := OpenVerifiedProcess(pid, 0); err == nil || h != 0 {
+		CloseHandle(h)
+		t.Fatalf("OpenVerifiedProcess(self, 0) unexpectedly succeeded: h=0x%X err=%v", h, err)
+	}
+	if h, err := OpenVerifiedQuotaProcess(pid, 0); err == nil || h != 0 {
+		CloseHandle(h)
+		t.Fatalf("OpenVerifiedQuotaProcess(self, 0) unexpectedly succeeded: h=0x%X err=%v", h, err)
+	}
+
+	var creation, exit, kernel, user int64
+	r1, _, err := procGetProcessTimes.Call(
+		hSelf,
+		uintptr(unsafe.Pointer(&creation)),
+		uintptr(unsafe.Pointer(&exit)),
+		uintptr(unsafe.Pointer(&kernel)),
+		uintptr(unsafe.Pointer(&user)),
+	)
+	if r1 == 0 || creation <= 0 {
+		t.Fatalf("GetProcessTimes failed: r1=%d creation=%d err=%v", r1, creation, err)
+	}
+	if !VerifyProcessCreateTime(hSelf, creation) {
+		t.Fatalf("VerifyProcessCreateTime(hSelf, %d) = false, want true", creation)
+	}
+	if VerifyProcessCreateTime(hSelf, creation+1) {
+		t.Fatalf("VerifyProcessCreateTime(hSelf, %d) = true, want false", creation+1)
+	}
+}
+
+func TestJobObjectSilentBreakawayFlag(t *testing.T) {
+	hJob, err := CreateAnonymousJobObject()
+	if err != nil || hJob == 0 {
+		t.Fatalf("CreateAnonymousJobObject failed: %v", err)
+	}
+	defer CloseHandle(hJob)
+
+	procQueryInformationJobObject := modKernel32.NewProc("QueryInformationJobObject")
+	if err := procQueryInformationJobObject.Find(); err != nil {
+		t.Fatalf("QueryInformationJobObject unavailable: %v", err)
+	}
+
+	const capBytes = uintptr(64) << 20
+	if err := SetJobProcessMemoryLimit(hJob, capBytes); err != nil {
+		t.Fatalf("SetJobProcessMemoryLimit(%d) failed: %v", capBytes, err)
+	}
+
+	var info JobObjectExtendedLimitInformation
+	var retLen uint32
+	r1, _, callErr := procQueryInformationJobObject.Call(
+		hJob,
+		uintptr(JobObjectExtendedLimitInfoClass),
+		uintptr(unsafe.Pointer(&info)),
+		unsafe.Sizeof(info),
+		uintptr(unsafe.Pointer(&retLen)),
+	)
+	if r1 == 0 {
+		t.Fatalf("QueryInformationJobObject failed: %v", callErr)
+	}
+	wantFlags := JobObjectLimitProcessMemory | JobObjectLimitSilentBreakawayOK
+	if info.BasicLimitInformation.LimitFlags&wantFlags != wantFlags {
+		t.Fatalf("LimitFlags = 0x%X, want bits 0x%X set", info.BasicLimitInformation.LimitFlags, wantFlags)
+	}
+	if info.ProcessMemoryLimit != capBytes {
+		t.Fatalf("ProcessMemoryLimit = %d, want %d", info.ProcessMemoryLimit, capBytes)
+	}
+
+	if err := SetJobProcessMemoryLimit(hJob, 0); err != nil {
+		t.Fatalf("SetJobProcessMemoryLimit(0) failed: %v", err)
+	}
+	info = JobObjectExtendedLimitInformation{}
+	r1, _, callErr = procQueryInformationJobObject.Call(
+		hJob,
+		uintptr(JobObjectExtendedLimitInfoClass),
+		uintptr(unsafe.Pointer(&info)),
+		unsafe.Sizeof(info),
+		uintptr(unsafe.Pointer(&retLen)),
+	)
+	if r1 == 0 {
+		t.Fatalf("QueryInformationJobObject after clear failed: %v", callErr)
+	}
+	if info.BasicLimitInformation.LimitFlags != 0 || info.ProcessMemoryLimit != 0 {
+		t.Fatalf("after clear got flags=0x%X limit=%d, want 0/0", info.BasicLimitInformation.LimitFlags, info.ProcessMemoryLimit)
+	}
+}
+
+func TestEnableRequiredPrivilegesChecksQuota(t *testing.T) {
+	errProfSentinel := errors.New("prof denied")
+	errQuotaSentinel := errors.New("quota denied")
+	errDebugSentinel := errors.New("debug denied")
+
+	// Required privileges succeed even when SeDebugPrivilege fails.
+	err := enableRequiredPrivilegesWith(func(priv uint32, _ bool) error {
+		if priv == SeDebugPrivilege {
+			return errDebugSentinel
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("expected nil when Profile+Quota succeed, got %v", err)
+	}
+
+	// SeIncreaseQuotaPrivilege failure must not be ignored when SeProfileSingleProcessPrivilege succeeds.
+	err = enableRequiredPrivilegesWith(func(priv uint32, _ bool) error {
+		if priv == SeIncreaseQuotaPrivilege {
+			return errQuotaSentinel
+		}
+		return nil
+	})
+	if !errors.Is(err, errQuotaSentinel) {
+		t.Fatalf("expected errQuotaSentinel wrapped when only quota fails, got %v", err)
+	}
+
+	// SeProfileSingleProcessPrivilege failure only.
+	err = enableRequiredPrivilegesWith(func(priv uint32, _ bool) error {
+		if priv == SeProfileSingleProcessPrivilege {
+			return errProfSentinel
+		}
+		return nil
+	})
+	if !errors.Is(err, errProfSentinel) {
+		t.Fatalf("expected errProfSentinel wrapped when only prof fails, got %v", err)
+	}
+
+	// Both required privileges fail.
+	err = enableRequiredPrivilegesWith(func(priv uint32, _ bool) error {
+		switch priv {
+		case SeProfileSingleProcessPrivilege:
+			return errProfSentinel
+		case SeIncreaseQuotaPrivilege:
+			return errQuotaSentinel
+		default:
+			return nil
+		}
+	})
+	if !errors.Is(err, errProfSentinel) || !errors.Is(err, errQuotaSentinel) {
+		t.Fatalf("expected both errors wrapped, got %v", err)
+	}
+}
+
+func TestAudioCacheGenerationOrdering(t *testing.T) {
+	origQuery := queryAudioPIDs
+	defer func() {
+		queryAudioPIDs = origQuery
+		audioCacheMu.Lock()
+		audioCacheAt = time.Time{}
+		audioCacheValue = nil
+		audioCacheSeq = 0
+		audioCacheMu.Unlock()
+		audioRefreshing.Store(false)
+	}()
+
+	audioCacheMu.Lock()
+	audioCacheAt = time.Time{}
+	audioCacheValue = nil
+	audioCacheSeq = 0
+	audioCacheMu.Unlock()
+	audioRefreshing.Store(false)
+
+	asyncEntered := make(chan struct{})
+	allowAsyncFinish := make(chan struct{})
+	var asyncMode atomic.Bool
+	asyncMode.Store(true)
+
+	queryAudioPIDs = func() map[uint32]struct{} {
+		if asyncMode.Swap(false) {
+			close(asyncEntered)
+			<-allowAsyncFinish
+			return map[uint32]struct{}{101: {}}
+		}
+		return map[uint32]struct{}{202: {}}
+	}
+
+	WarmupAudioCacheAsync()
+	select {
+	case <-asyncEntered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("WarmupAudioCacheAsync did not start in time")
+	}
+
+	// Synchronous scan runs while async warmup is still blocked.
+	syncRes := QueryActiveAudioPIDsFast(2*time.Second, 6*time.Second)
+	if _, ok := syncRes[202]; !ok || len(syncRes) != 1 {
+		t.Fatalf("sync QueryActiveAudioPIDsFast = %v, want {202}", syncRes)
+	}
+
+	// Unblock stale async warmup and wait until it finishes.
+	close(allowAsyncFinish)
+	deadline := time.Now().Add(2 * time.Second)
+	for audioRefreshing.Load() {
+		if time.Now().After(deadline) {
+			t.Fatal("audioRefreshing did not reset in time")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	// Cache must retain newer synchronous result {202}, NOT stale async {101}.
+	cached := QueryActiveAudioPIDsFast(2*time.Second, 6*time.Second)
+	if _, ok := cached[202]; !ok || len(cached) != 1 {
+		t.Fatalf("cached after stale async completion = %v, want {202}", cached)
+	}
+}
+
+func TestTrayHookCallbackReuseAndRegistrationID(t *testing.T) {
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+
+	procCreateWindowExW := modUser32.NewProc("CreateWindowExW")
+	procDestroyWindow := modUser32.NewProc("DestroyWindow")
+	procSendMessageW := modUser32.NewProc("SendMessageW")
+
+	cls, _ := syscall.UTF16PtrFromString("STATIC")
+	hwnd, _, err := procCreateWindowExW.Call(
+		0,
+		uintptr(unsafe.Pointer(cls)),
+		0,
+		0,
+		0, 0, 0, 0,
+		0, // top-level hidden window so EnumThreadWindows visits it
+		0, 0, 0,
+	)
+	if hwnd == 0 {
+		t.Fatalf("CreateWindowExW failed: %v", err)
+	}
+	defer procDestroyWindow.Call(hwnd)
+
+	var clsBuf [64]uint16
+	n, _, _ := procGetClassNameW.Call(hwnd, uintptr(unsafe.Pointer(&clsBuf[0])), uintptr(len(clsBuf)))
+	if n == 0 {
+		t.Fatal("GetClassNameW failed on test window")
+	}
+	actualClass := syscall.UTF16ToString(clsBuf[:n])
+
+	// Verify findCurrentThreadWindowByClass reuses a single callback across >2000 calls (Go's callback limit).
+	var firstCb uintptr
+	for i := 0; i < 2500; i++ {
+		found := findCurrentThreadWindowByClass(actualClass)
+		if found == 0 {
+			t.Fatalf("iteration %d: findCurrentThreadWindowByClass(%q) returned 0", i, actualClass)
+		}
+		if i == 0 {
+			firstCb = trayEnumCbPtr
+			if firstCb == 0 {
+				t.Fatal("trayEnumCbPtr = 0 after first call")
+			}
+		} else if trayEnumCbPtr != firstCb {
+			t.Fatalf("iteration %d: trayEnumCbPtr changed from 0x%X to 0x%X", i, firstCb, trayEnumCbPtr)
+		}
+	}
+
+	// Verify RemoveWindowSubclass export is resolvable.
+	if err := procRemoveWindowSubclass.Find(); err != nil {
+		t.Fatalf("procRemoveWindowSubclass.Find() failed: %v", err)
+	}
+
+	// Verify monotonic registration ID prevents stale uninstall from removing a newer hook.
+	hits1 := 0
+	hits2 := 0
+	uninstall1, ok1 := InstallWindowTrayMiddleClickHook(hwnd, func() { hits1++ })
+	if !ok1 {
+		t.Fatal("first InstallWindowTrayMiddleClickHook returned ok=false")
+	}
+	uninstall2, ok2 := InstallWindowTrayMiddleClickHook(hwnd, func() { hits2++ })
+	if !ok2 {
+		t.Fatal("second InstallWindowTrayMiddleClickHook returned ok=false")
+	}
+
+	// Stale uninstall1 must not remove hook 2.
+	uninstall1()
+	procSendMessageW.Call(hwnd, wmMyGoAppTray, 1, wmMButtonUp)
+	if hits1 != 0 || hits2 != 1 {
+		t.Fatalf("after stale uninstall1: hits1=%d hits2=%d, want 0/1", hits1, hits2)
+	}
+
+	// Active uninstall2 removes hook 2 cleanly.
+	uninstall2()
+	procSendMessageW.Call(hwnd, wmMyGoAppTray, 1, wmMButtonUp)
+	if hits1 != 0 || hits2 != 1 {
+		t.Fatalf("after active uninstall2: hits1=%d hits2=%d, want 0/1", hits1, hits2)
+	}
+}
+
+func TestPowerNotificationsLockFreeAndErrorClear(t *testing.T) {
+	defer func() {
+		powerSubscriber.mu.Lock()
+		powerSubscriber.handles = nil
+		powerSubscriber.handler.Store(nil)
+		powerSubscriber.mu.Unlock()
+	}()
+
+	// 1. Failing all registrations must clear handler.
+	err := subscribePowerNotificationsWith(func(GUID, uint32) {}, func(*GUID) (uintptr, bool) {
+		return 0, false
+	})
+	if err == nil {
+		t.Fatal("expected error when all registrations fail")
+	}
+	if powerSubscriber.handler.Load() != nil {
+		t.Fatal("expected handler cleared when all registrations fail")
+	}
+
+	// 2. AB-BA deadlock regression: unregister blocks while calling powerNotifyRoutine concurrently.
+	var nextHandle uintptr = 100
+	var calls atomic.Int32
+	err = subscribePowerNotificationsWith(func(_ GUID, v uint32) {
+		calls.Add(int32(v))
+	}, func(*GUID) (uintptr, bool) {
+		nextHandle++
+		return nextHandle, true
+	})
+	if err != nil {
+		t.Fatalf("mock subscribe failed: %v", err)
+	}
+
+	payload := struct {
+		hdr powerBroadcastSettingHeader
+		val uint32
+	}{
+		hdr: powerBroadcastSettingHeader{PowerSetting: GuidACDCPowerSource, DataLength: 4},
+		val: 1,
+	}
+	if unsafe.Offsetof(payload.val) != unsafe.Sizeof(powerBroadcastSettingHeader{}) {
+		t.Fatalf("unexpected payload offset: %d vs %d", unsafe.Offsetof(payload.val), unsafe.Sizeof(powerBroadcastSettingHeader{}))
+	}
+
+	powerNotifyRoutine(0, pbtPowerSettingChange, uintptr(unsafe.Pointer(&payload)))
+	if calls.Load() != 1 {
+		t.Fatalf("calls = %d, want 1", calls.Load())
+	}
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		unsubscribePowerNotificationsWith(func(_ uintptr) {
+			// Simulate OS PowerSettingUnregisterNotification waiting for an in-flight powerNotifyRoutine
+			// on another thread while Unsubscribe is active.
+			var wg sync.WaitGroup
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				powerNotifyRoutine(0, pbtPowerSettingChange, uintptr(unsafe.Pointer(&payload)))
+			}()
+			wg.Wait()
+		})
+	}()
+
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("UnsubscribePowerNotifications deadlocked with concurrent powerNotifyRoutine")
+	}
+	if powerSubscriber.handler.Load() != nil {
+		t.Fatal("expected handler cleared after unsubscribe")
+	}
+
+	// 3. Real OS Subscribe/Unsubscribe smoke test.
+	if err := SubscribePowerNotifications(func(GUID, uint32) {}); err != nil {
+		t.Fatalf("real SubscribePowerNotifications failed: %v", err)
+	}
+	UnsubscribePowerNotifications()
+	if powerSubscriber.handler.Load() != nil {
+		t.Fatal("expected handler cleared after real UnsubscribePowerNotifications")
+	}
+}
+
+func TestSetPowerModeDoesNotFallbackOnPerSourceError(t *testing.T) {
+	fallbackCalled := false
+	errPerSource := setPowerModeWith(
+		true,
+		func(GUID) uintptr { return 0x57 },
+		"PowerSetUserConfiguredDCPowerMode",
+		func(GUID) error {
+			fallbackCalled = true
+			return nil
+		},
+		GuidOverlayBestPowerEfficiency,
+	)
+	if errPerSource == nil {
+		t.Fatal("expected error when per-source API fails")
+	}
+	if fallbackCalled {
+		t.Fatal("fallback overlay mutator must NOT be called when per-source API exists and fails")
+	}
+
+	fallbackCalled = false
+	errFallback := setPowerModeWith(
+		false,
+		func(GUID) uintptr { return 0x57 },
+		"PowerSetUserConfiguredDCPowerMode",
+		func(GUID) error {
+			fallbackCalled = true
+			return nil
+		},
+		GuidOverlayBestPowerEfficiency,
+	)
+	if errFallback != nil || !fallbackCalled {
+		t.Fatalf("expected fallback called cleanly when per-source API absent, err=%v called=%v", errFallback, fallbackCalled)
+	}
+}
+
+func TestEnsureConsoleLogic(t *testing.T) {
+	// 1. Already has console window -> returns true without attach/alloc.
+	allocCalled := false
+	rebindCalled := false
+	ok := ensureConsoleWith(
+		func() bool { return true },
+		func() bool { t.Fatal("attachParent should not run when console window exists"); return false },
+		func() bool { allocCalled = true; return true },
+		func() (syscall.Handle, syscall.Handle, syscall.Handle) { return 0, 0, 0 },
+		func(syscall.Handle, syscall.Handle, syscall.Handle) { rebindCalled = true },
+	)
+	if !ok || allocCalled || rebindCalled {
+		t.Fatalf("existing console branch: ok=%v alloc=%v rebind=%v", ok, allocCalled, rebindCalled)
+	}
+
+	// 2. AttachParentConsole succeeds -> returns true without AllocConsole.
+	allocCalled = false
+	ok = ensureConsoleWith(
+		func() bool { return false },
+		func() bool { return true },
+		func() bool { allocCalled = true; return true },
+		func() (syscall.Handle, syscall.Handle, syscall.Handle) { return 0, 0, 0 },
+		func(syscall.Handle, syscall.Handle, syscall.Handle) {},
+	)
+	if !ok || allocCalled {
+		t.Fatalf("attach parent branch: ok=%v alloc=%v", ok, allocCalled)
+	}
+
+	// 3. AttachParentConsole fails, valid pipe exists -> returns false without AllocConsole.
+	allocCalled = false
+	ok = ensureConsoleWith(
+		func() bool { return false },
+		func() bool { return false },
+		func() bool { allocCalled = true; return true },
+		func() (syscall.Handle, syscall.Handle, syscall.Handle) { return 123, 0, syscall.InvalidHandle },
+		func(syscall.Handle, syscall.Handle, syscall.Handle) { rebindCalled = true },
+	)
+	if ok || allocCalled || rebindCalled {
+		t.Fatalf("piped stdio branch: ok=%v alloc=%v rebind=%v", ok, allocCalled, rebindCalled)
+	}
+
+	// 4. AttachParentConsole fails, all stdio handles invalid -> AllocConsole + rebind.
+	allocCalled = false
+	rebindCalled = false
+	ok = ensureConsoleWith(
+		func() bool { return false },
+		func() bool { return false },
+		func() bool { allocCalled = true; return true },
+		func() (syscall.Handle, syscall.Handle, syscall.Handle) { return 0, syscall.InvalidHandle, 0 },
+		func(outH, errH, inH syscall.Handle) {
+			rebindCalled = true
+			if outH != 0 || errH != syscall.InvalidHandle || inH != 0 {
+				t.Fatalf("unexpected handles passed to rebind: %v %v %v", outH, errH, inH)
+			}
+		},
+	)
+	if !ok || !allocCalled || !rebindCalled {
+		t.Fatalf("alloc console branch: ok=%v alloc=%v rebind=%v", ok, allocCalled, rebindCalled)
+	}
+
+	// 5. AllocConsole fails -> returns false without rebind.
+	rebindCalled = false
+	ok = ensureConsoleWith(
+		func() bool { return false },
+		func() bool { return false },
+		func() bool { return false },
+		func() (syscall.Handle, syscall.Handle, syscall.Handle) { return 0, 0, 0 },
+		func(syscall.Handle, syscall.Handle, syscall.Handle) { rebindCalled = true },
+	)
+	if ok || rebindCalled {
+		t.Fatalf("alloc fail branch: ok=%v rebind=%v", ok, rebindCalled)
+	}
+}
+
+func TestTryAcquireInstanceMutexAndReleaseHandle(t *testing.T) {
+	if h, err := TryAcquireInstanceMutex(""); err == nil || h != 0 {
+		ReleaseHandle(h)
+		t.Fatalf("empty mutex name unexpectedly succeeded: h=0x%X err=%v", h, err)
+	}
+
+	mutexName := fmt.Sprintf("Local\\VeilMem_WinapiTest_%d_%d", os.Getpid(), time.Now().UnixNano())
+	h1, err := TryAcquireInstanceMutex(mutexName)
+	if err != nil || h1 == 0 {
+		t.Fatalf("first TryAcquireInstanceMutex failed: h=0x%X err=%v", h1, err)
+	}
+	defer ReleaseHandle(h1)
+
+	h2, err2 := TryAcquireInstanceMutex(mutexName)
+	if err2 == nil || h2 != 0 || !errors.Is(err2, syscall.ERROR_ALREADY_EXISTS) {
+		ReleaseHandle(h2)
+		t.Fatalf("duplicate TryAcquireInstanceMutex = (0x%X, %v), want (0, ERROR_ALREADY_EXISTS)", h2, err2)
+	}
+
+	// Verify repeated duplicate attempts do not leak mutex handles.
+	procGetProcessHandleCount := modKernel32.NewProc("GetProcessHandleCount")
+	hSelf, _, _ := procGetCurrentProcess.Call()
+	var beforeHandles, afterHandles uint32
+	if procGetProcessHandleCount.Find() == nil && hSelf != 0 {
+		procGetProcessHandleCount.Call(hSelf, uintptr(unsafe.Pointer(&beforeHandles)))
+		for i := 0; i < 200; i++ {
+			hDup, errDup := TryAcquireInstanceMutex(mutexName)
+			if errDup == nil || hDup != 0 {
+				ReleaseHandle(hDup)
+				t.Fatalf("iteration %d: expected duplicate failure, got h=0x%X err=%v", i, hDup, errDup)
+			}
+		}
+		procGetProcessHandleCount.Call(hSelf, uintptr(unsafe.Pointer(&afterHandles)))
+		if afterHandles > beforeHandles+16 {
+			t.Fatalf("handle leak detected on duplicate mutex acquisition: before=%d after=%d", beforeHandles, afterHandles)
+		}
+	}
+
+	ReleaseHandle(h1)
+	ReleaseHandle(0)
+	ReleaseHandle(invalidHandleValue)
+
+	h3, err3 := TryAcquireInstanceMutex(mutexName)
+	if err3 != nil || h3 == 0 {
+		t.Fatalf("re-acquire after ReleaseHandle failed: h=0x%X err=%v", h3, err3)
+	}
+	ReleaseHandle(h3)
 }

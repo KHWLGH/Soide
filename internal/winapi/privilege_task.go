@@ -44,18 +44,25 @@ func init() {
 	}
 }
 
-func EnableRequiredPrivileges() error {
-	errProf := adjustPrivilege(SeProfileSingleProcessPrivilege, true)
-	errQuota := adjustPrivilege(SeIncreaseQuotaPrivilege, true)
+func enableRequiredPrivilegesWith(adjust func(uint32, bool) error) error {
+	errProf := adjust(SeProfileSingleProcessPrivilege, true)
+	errQuota := adjust(SeIncreaseQuotaPrivilege, true)
 	// Best-effort SeDebugPrivilege allows least-privilege quota handles on sandboxed renderer processes.
-	_ = adjustPrivilege(SeDebugPrivilege, true)
+	_ = adjust(SeDebugPrivilege, true)
 	if errProf != nil && errQuota != nil {
-		return fmt.Errorf("请以管理员身份运行（缺少内核内存列表清理特权: %v）", errProf)
+		return fmt.Errorf("请以管理员身份运行（缺少内核内存列表清理特权: %w; %w）", errProf, errQuota)
 	}
 	if errProf != nil {
 		return fmt.Errorf("SeProfileSingleProcessPrivilege 未就绪: %w", errProf)
 	}
+	if errQuota != nil {
+		return fmt.Errorf("SeIncreaseQuotaPrivilege 未就绪: %w", errQuota)
+	}
 	return nil
+}
+
+func EnableRequiredPrivileges() error {
+	return enableRequiredPrivilegesWith(adjustPrivilege)
 }
 
 func adjustPrivilege(priv uint32, enable bool) error {

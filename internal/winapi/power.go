@@ -5,6 +5,7 @@ package winapi
 import (
 	"fmt"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"unsafe"
 )
@@ -166,15 +167,24 @@ func init() {
 }
 
 var (
-	powerCbOnce     sync.Once
-	powerCbPtr      uintptr
-	powerSubscriber struct {
-		mu      sync.RWMutex
-		handler func(setting GUID, dwordVal uint32)
+	powerCbOnce          sync.Once
+	powerCbPtr           uintptr
+	powerSubscribeParams deviceNotifySubscribeParams
+	powerSubscriber      struct {
+		mu      sync.Mutex
+		handler atomic.Pointer[func(setting GUID, dwordVal uint32)]
 		handles []uintptr
-		params  deviceNotifySubscribeParams
 	}
 )
+
+func setPowerNotifyHandler(handler func(setting GUID, dwordVal uint32)) {
+	if handler == nil {
+		powerSubscriber.handler.Store(nil)
+		return
+	}
+	fn := handler
+	powerSubscriber.handler.Store(&fn)
+}
 
 func powerNotifyRoutine(context uintptr, changeType uint32, settingPtr uintptr) uintptr {
 	if changeType != pbtPowerSettingChange || settingPtr == 0 {
@@ -187,11 +197,10 @@ func powerNotifyRoutine(context uintptr, changeType uint32, settingPtr uintptr) 
 	}
 	val := *(*uint32)(unsafe.Add(base, unsafe.Sizeof(powerBroadcastSettingHeader{})))
 
-	powerSubscriber.mu.RLock()
-	fn := powerSubscriber.handler
-	powerSubscriber.mu.RUnlock()
-	if fn != nil {
-		fn(hdr.PowerSetting, val)
+	if fnPtr := powerSubscriber.handler.Load(); fnPtr != nil {
+		if fn := *fnPtr; fn != nil {
+			fn(hdr.PowerSetting, val)
+		}
 	}
 	return 0
 }
@@ -250,24 +259,34 @@ func QuerySystemPower() PowerStateSnapshot {
 	return snap
 }
 
-func SubscribePowerNotifications(handler func(setting GUID, dwordVal uint32)) error {
-	powerCbOnce.Do(func() {
-		powerCbPtr = syscall.NewCallback(powerNotifyRoutine)
-	})
+func registerPowerSettingNotif(g *GUID) (uintptr, bool) {
+	var hReg uintptr
+	ret, _, _ := procPowerSettingRegisterNotif.Call(
+		uintptr(unsafe.Pointer(g)),
+		uintptr(deviceNotifyCallback),
+		uintptr(unsafe.Pointer(&powerSubscribeParams)),
+		uintptr(unsafe.Pointer(&hReg)),
+	)
+	return hReg, ret == 0 && hReg != 0
+}
 
+func unregisterPowerSettingNotif(h uintptr) {
+	_, _, _ = procPowerSettingUnregisterNotif.Call(h)
+}
+
+func subscribePowerNotificationsWith(
+	handler func(setting GUID, dwordVal uint32),
+	registerFn func(*GUID) (uintptr, bool),
+) error {
 	powerSubscriber.mu.Lock()
 	defer powerSubscriber.mu.Unlock()
 
 	if len(powerSubscriber.handles) > 0 {
-		powerSubscriber.handler = handler
+		setPowerNotifyHandler(handler)
 		return nil
 	}
 
-	powerSubscriber.handler = handler
-	powerSubscriber.params = deviceNotifySubscribeParams{
-		Callback: powerCbPtr,
-		Context:  0,
-	}
+	setPowerNotifyHandler(handler)
 
 	guids := []*GUID{
 		&GuidACDCPowerSource,
@@ -277,33 +296,43 @@ func SubscribePowerNotifications(handler func(setting GUID, dwordVal uint32)) er
 	}
 
 	for _, g := range guids {
-		var hReg uintptr
-		ret, _, _ := procPowerSettingRegisterNotif.Call(
-			uintptr(unsafe.Pointer(g)),
-			uintptr(deviceNotifyCallback),
-			uintptr(unsafe.Pointer(&powerSubscriber.params)),
-			uintptr(unsafe.Pointer(&hReg)),
-		)
-		if ret == 0 && hReg != 0 {
+		if hReg, ok := registerFn(g); ok {
 			powerSubscriber.handles = append(powerSubscriber.handles, hReg)
 		}
 	}
 
 	if len(powerSubscriber.handles) == 0 {
+		powerSubscriber.handler.Store(nil)
 		return fmt.Errorf("PowerSettingRegisterNotification failed to register any callbacks")
 	}
 	return nil
 }
 
-func UnsubscribePowerNotifications() {
-	powerSubscriber.mu.Lock()
-	defer powerSubscriber.mu.Unlock()
+func SubscribePowerNotifications(handler func(setting GUID, dwordVal uint32)) error {
+	powerCbOnce.Do(func() {
+		powerCbPtr = syscall.NewCallback(powerNotifyRoutine)
+		powerSubscribeParams = deviceNotifySubscribeParams{
+			Callback: powerCbPtr,
+			Context:  0,
+		}
+	})
+	return subscribePowerNotificationsWith(handler, registerPowerSettingNotif)
+}
 
-	for _, h := range powerSubscriber.handles {
-		_, _, _ = procPowerSettingUnregisterNotif.Call(h)
-	}
+func unsubscribePowerNotificationsWith(unregisterFn func(uintptr)) {
+	powerSubscriber.mu.Lock()
+	handles := powerSubscriber.handles
 	powerSubscriber.handles = nil
-	powerSubscriber.handler = nil
+	powerSubscriber.handler.Store(nil)
+	powerSubscriber.mu.Unlock()
+
+	for _, h := range handles {
+		unregisterFn(h)
+	}
+}
+
+func UnsubscribePowerNotifications() {
+	unsubscribePowerNotificationsWith(unregisterPowerSettingNotif)
 }
 
 func GetActualOverlayPowerScheme() (GUID, error) {
@@ -351,19 +380,42 @@ func GetDCPowerMode() (GUID, error) {
 	return GetActualOverlayPowerScheme()
 }
 
+func setPowerModeWith(
+	perSourceFound bool,
+	callPerSource func(GUID) uintptr,
+	apiName string,
+	fallback func(GUID) error,
+	g GUID,
+) error {
+	if perSourceFound {
+		if ret := callPerSource(g); ret != 0 {
+			return fmt.Errorf("%s returned 0x%X", apiName, uint32(ret))
+		}
+		return nil
+	}
+	return fallback(g)
+}
+
+func setUserConfiguredPowerMode(proc *syscall.LazyProc, apiName string, g GUID) error {
+	return setPowerModeWith(
+		proc.Find() == nil,
+		func(guid GUID) uintptr {
+			ret, _, _ := proc.Call(uintptr(unsafe.Pointer(&guid)))
+			return ret
+		},
+		apiName,
+		SetActiveOverlayPowerScheme,
+		g,
+	)
+}
+
 // SetDCPowerMode sets the DC (battery) Power Mode GUID explicitly without ever mutating AC mode.
 func SetDCPowerMode(g GUID) error {
-	if procPowerSetUserConfiguredDCPowerMode.Find() == nil {
-		ret, _, _ := procPowerSetUserConfiguredDCPowerMode.Call(uintptr(unsafe.Pointer(&g)))
-		if ret == 0 {
-			return nil
-		}
-		if err := SetActiveOverlayPowerScheme(g); err == nil {
-			return nil
-		}
-		return fmt.Errorf("PowerSetUserConfiguredDCPowerMode returned 0x%X", uint32(ret))
-	}
-	return SetActiveOverlayPowerScheme(g)
+	return setUserConfiguredPowerMode(
+		procPowerSetUserConfiguredDCPowerMode,
+		"PowerSetUserConfiguredDCPowerMode",
+		g,
+	)
 }
 
 // GetACPowerMode reads the AC (plugged-in) Power Mode GUID.
@@ -381,17 +433,11 @@ func GetACPowerMode() (GUID, error) {
 
 // SetACPowerMode sets the AC (plugged-in) Power Mode GUID explicitly.
 func SetACPowerMode(g GUID) error {
-	if procPowerSetUserConfiguredACPowerMode.Find() == nil {
-		ret, _, _ := procPowerSetUserConfiguredACPowerMode.Call(uintptr(unsafe.Pointer(&g)))
-		if ret == 0 {
-			return nil
-		}
-		if err := SetActiveOverlayPowerScheme(g); err == nil {
-			return nil
-		}
-		return fmt.Errorf("PowerSetUserConfiguredACPowerMode returned 0x%X", uint32(ret))
-	}
-	return SetActiveOverlayPowerScheme(g)
+	return setUserConfiguredPowerMode(
+		procPowerSetUserConfiguredACPowerMode,
+		"PowerSetUserConfiguredACPowerMode",
+		g,
+	)
 }
 
 func GetPowerModeForSource(onBattery bool) (GUID, error) {

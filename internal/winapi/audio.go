@@ -47,10 +47,13 @@ var (
 	recentAudibleMu sync.Mutex
 	recentAudibleAt = make(map[uint32]time.Time, 16)
 
-	audioCacheMu     sync.Mutex
-	audioCacheAt     time.Time
-	audioCacheValue  map[uint32]struct{}
-	audioRefreshing  atomic.Bool
+	audioCacheMu    sync.Mutex
+	audioCacheAt    time.Time
+	audioCacheValue map[uint32]struct{}
+	audioCacheSeq   uint64
+	audioScanSeq    atomic.Uint64
+	audioRefreshing atomic.Bool
+	queryAudioPIDs  = QueryActiveAudioPIDs
 )
 
 func vtblMethod(obj uintptr, index uintptr) uintptr {
@@ -64,19 +67,39 @@ func comRelease(obj uintptr) {
 	}
 }
 
+func copyPIDSet(src map[uint32]struct{}) map[uint32]struct{} {
+	cp := make(map[uint32]struct{}, len(src))
+	for k := range src {
+		cp[k] = struct{}{}
+	}
+	return cp
+}
+
+func commitAudioCache(seq uint64, fresh map[uint32]struct{}, copyMap bool) {
+	audioCacheMu.Lock()
+	if seq > audioCacheSeq {
+		audioCacheSeq = seq
+		audioCacheAt = time.Now()
+		if copyMap {
+			audioCacheValue = copyPIDSet(fresh)
+		} else {
+			audioCacheValue = fresh
+		}
+	}
+	audioCacheMu.Unlock()
+}
+
 // WarmupAudioCacheAsync primes the CoreAudio session cache in a background goroutine
 // so the first fast-path memory reap never blocks on COM initialization.
 func WarmupAudioCacheAsync() {
 	if !audioRefreshing.CompareAndSwap(false, true) {
 		return
 	}
+	seq := audioScanSeq.Add(1)
 	go func() {
 		defer audioRefreshing.Store(false)
-		fresh := QueryActiveAudioPIDs()
-		audioCacheMu.Lock()
-		audioCacheAt = time.Now()
-		audioCacheValue = fresh
-		audioCacheMu.Unlock()
+		fresh := queryAudioPIDs()
+		commitAudioCache(seq, fresh, false)
 	}()
 }
 
@@ -96,10 +119,7 @@ func QueryActiveAudioPIDsFast(staleAfter, maxAge time.Duration) map[uint32]struc
 	if audioCacheValue != nil {
 		age := time.Since(audioCacheAt)
 		if age < maxAge {
-			cp := make(map[uint32]struct{}, len(audioCacheValue))
-			for k := range audioCacheValue {
-				cp[k] = struct{}{}
-			}
+			cp := copyPIDSet(audioCacheValue)
 			audioCacheMu.Unlock()
 			if age >= staleAfter {
 				WarmupAudioCacheAsync()
@@ -109,14 +129,9 @@ func QueryActiveAudioPIDsFast(staleAfter, maxAge time.Duration) map[uint32]struc
 	}
 	audioCacheMu.Unlock()
 
-	fresh := QueryActiveAudioPIDs()
-	audioCacheMu.Lock()
-	audioCacheAt = time.Now()
-	audioCacheValue = make(map[uint32]struct{}, len(fresh))
-	for k := range fresh {
-		audioCacheValue[k] = struct{}{}
-	}
-	audioCacheMu.Unlock()
+	seq := audioScanSeq.Add(1)
+	fresh := queryAudioPIDs()
+	commitAudioCache(seq, fresh, true)
 	return fresh
 }
 
