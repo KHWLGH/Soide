@@ -325,7 +325,7 @@ func (s *Shell) renderQuickPolicyPopover(c *ui.Context) {
 			})
 			if moreBtn.Clicked() {
 				s.quickPolicyOpen = false
-				s.activeTab = 4
+				s.setActiveTab(4)
 			}
 		})
 

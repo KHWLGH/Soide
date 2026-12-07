@@ -48,6 +48,33 @@ func (s *Shell) refreshRuleMatchCache() {
 	if err != nil {
 		return
 	}
+	s.applyRuleMatchCache(snap)
+}
+
+func (s *Shell) refreshRuleMatchCacheAsync() {
+	if !s.ruleCacheBusy.CompareAndSwap(false, true) {
+		return
+	}
+	go func() {
+		defer s.ruleCacheBusy.Store(false)
+		snap, err := s.snapshotter.Capture(false)
+		if err != nil || snap == nil {
+			return
+		}
+		s.runOnUI(func() {
+			if s.explicitQuit.Load() {
+				return
+			}
+			s.applyRuleMatchCache(snap)
+			s.invalidateWindow()
+		})
+	}()
+}
+
+func (s *Shell) applyRuleMatchCache(snap *engine.SystemSnapshot) {
+	if snap == nil {
+		return
+	}
 	byName := make(map[string]*runningProcCount, 64)
 	for _, p := range snap.Procs {
 		if p.ExemptReason == engine.ExemptSelfOrSystem || p.LowerName == "" {
@@ -129,6 +156,8 @@ func (s *Shell) renderRulesTab(c *ui.Context) {
 		)
 		if s.ruleSubTab != prevSub {
 			s.ruleEditIndex = -1
+			s.rulePatternInput = ""
+			s.ruleNoteInput = ""
 			s.ruleClearConfirm = false
 			s.rulePickerModal = false
 			s.capPickerModal = false
@@ -139,7 +168,7 @@ func (s *Shell) renderRulesTab(c *ui.Context) {
 		ui.SearchField(c, &s.ruleSearch).Placeholder("筛选规则或进程名...").Label("筛选规则").Width(160)
 
 		if iconLabelButton(c, icoRefresh, "", false).Tooltip("刷新运行进程匹配状态").Clicked() {
-			s.refreshRuleMatchCache()
+			s.refreshRuleMatchCacheAsync()
 		}
 	})
 
@@ -197,54 +226,38 @@ func (s *Shell) renderProcessRuleListPane(c *ui.Context, isBlacklist bool) {
 				Padding(6, 12).Clicked()
 
 			if (patSubmitted || noteSubmitted || addClicked) && strings.TrimSpace(s.rulePatternInput) != "" {
-				pats := config.ParseRuleLines(s.rulePatternInput)
-				note := strings.TrimSpace(s.ruleNoteInput)
-				if s.ruleEditIndex >= 0 && s.ruleEditIndex < len(*rules) && len(pats) > 0 {
-					oldPat := (*rules)[s.ruleEditIndex].Pattern
-					wasEnabled := (*rules)[s.ruleEditIndex].Enabled
-					newPat := pats[0]
-					if isBlacklist {
-						s.cfg.RemoveBlacklistRule(oldPat)
-						s.cfg.AddBlacklistRule(newPat, note)
-						for i := range s.cfg.BlacklistRules {
-							if s.cfg.BlacklistRules[i].Pattern == newPat {
-								s.cfg.BlacklistRules[i].Enabled = wasEnabled
-							}
-						}
-					} else {
-						s.cfg.RemoveWhitelistRule(oldPat)
-						s.cfg.AddWhitelistRule(newPat, note)
-						for i := range s.cfg.WhitelistRules {
-							if s.cfg.WhitelistRules[i].Pattern == newPat {
-								s.cfg.WhitelistRules[i].Enabled = wasEnabled
-							}
-						}
+				if s.ruleEditIndex >= 0 && s.ruleEditIndex < len(*rules) {
+					ok, msg := s.saveEditedRule(isBlacklist, s.ruleEditIndex, s.rulePatternInput, s.ruleNoteInput)
+					toastMsg = msg
+					if ok {
+						dirty = true
 					}
-					s.ruleEditIndex = -1
-					s.rulePatternInput = ""
-					s.ruleNoteInput = ""
-					dirty = true
-					toastMsg = fmt.Sprintf("已更新%s规则: %s", listLabel, newPat)
-				} else if len(pats) > 0 {
-					added := 0
-					for _, p := range pats {
-						if isBlacklist {
-							if s.cfg.AddBlacklistRule(p, note) {
-								added++
+				} else {
+					pats := config.ParseRuleLines(s.rulePatternInput)
+					note := strings.TrimSpace(s.ruleNoteInput)
+					if len(pats) == 0 {
+						toastMsg = "请输入有效的进程名或通配符规则"
+					} else {
+						added := 0
+						for _, p := range pats {
+							if isBlacklist {
+								if s.cfg.AddBlacklistRule(p, note) {
+									added++
+								}
+							} else {
+								if s.cfg.AddWhitelistRule(p, note) {
+									added++
+								}
 							}
+						}
+						s.rulePatternInput = ""
+						s.ruleNoteInput = ""
+						dirty = true
+						if added == 1 {
+							toastMsg = fmt.Sprintf("已添加到%s: %s", listLabel, pats[0])
 						} else {
-							if s.cfg.AddWhitelistRule(p, note) {
-								added++
-							}
+							toastMsg = fmt.Sprintf("已批量添加 %d 条规则到%s", added, listLabel)
 						}
-					}
-					s.rulePatternInput = ""
-					s.ruleNoteInput = ""
-					dirty = true
-					if added == 1 {
-						toastMsg = fmt.Sprintf("已添加到%s: %s", listLabel, pats[0])
-					} else {
-						toastMsg = fmt.Sprintf("已批量添加 %d 条规则到%s", added, listLabel)
 					}
 				}
 			}
@@ -280,7 +293,7 @@ func (s *Shell) renderProcessRuleListPane(c *ui.Context, isBlacklist bool) {
 				ui.Text(c, roleHint).FontSize(11.5).TextColor(t.TextMuted).Grow(1).Shrink(1).SingleLine()
 
 				if iconLabelButton(c, icoLayers, "选择运行进程", false).Padding(4, 10).Clicked() {
-					s.refreshRuleMatchCache()
+					s.refreshRuleMatchCacheAsync()
 					s.rulePickerQuery = ""
 					s.rulePickerModal = true
 				}
@@ -304,6 +317,7 @@ func (s *Shell) renderProcessRuleListPane(c *ui.Context, isBlacklist bool) {
 									s.cfg.AddWhitelistRule(p, "剪贴板导入")
 								}
 							}
+							s.resetRuleEditState()
 							dirty = true
 							toastMsg = fmt.Sprintf("已从剪贴板导入 %d 条%s规则", len(pats), listLabel)
 						}
@@ -459,6 +473,7 @@ func (s *Shell) renderProcessRuleListPane(c *ui.Context, isBlacklist bool) {
 									s.ruleEditIndex = rIdx
 									s.rulePatternInput = rPat
 									s.ruleNoteInput = rNote
+									s.ruleClearConfirm = false
 								}
 								if iconLabelButton(c, icoTrash, "", false).
 									Padding(3, 7).Tooltip("删除该规则").Clicked() {
@@ -502,7 +517,7 @@ func (s *Shell) renderProcessRuleListPane(c *ui.Context, isBlacklist bool) {
 					s.ruleClearConfirm = true
 				} else {
 					s.ruleClearConfirm = false
-					s.ruleEditIndex = -1
+					s.resetRuleEditState()
 					*rules = []config.ProcessRule{}
 					if !isBlacklist {
 						s.cfg.CustomExclusions = nil
@@ -522,7 +537,7 @@ func (s *Shell) renderProcessRuleListPane(c *ui.Context, isBlacklist bool) {
 				ui.Text(c, "从运行中进程添加到"+listLabel).FontSize(14).FontWeight(600)
 				ui.Spacer(c)
 				if iconLabelButton(c, icoRefresh, "", false).Padding(4, 7).Tooltip("刷新进程列表").Clicked() {
-					s.refreshRuleMatchCache()
+					s.refreshRuleMatchCacheAsync()
 				}
 			})
 
@@ -567,6 +582,7 @@ func (s *Shell) renderProcessRuleListPane(c *ui.Context, isBlacklist bool) {
 										} else {
 											s.cfg.AddWhitelistRule(pName, "")
 										}
+										s.resetRuleEditState()
 										dirty = true
 										toastMsg = fmt.Sprintf("已将 %s 加入%s", dispName, listLabel)
 									}
@@ -598,7 +614,7 @@ func (s *Shell) renderProcessRuleListPane(c *ui.Context, isBlacklist bool) {
 		} else {
 			s.cfg.RemoveWhitelistRule(removePattern)
 		}
-		s.ruleEditIndex = -1
+		s.resetRuleEditState()
 		dirty = true
 		toastMsg = fmt.Sprintf("已从%s移除 %s", listLabel, removePattern)
 	}
@@ -611,7 +627,7 @@ func (s *Shell) renderProcessRuleListPane(c *ui.Context, isBlacklist bool) {
 			s.cfg.AddBlacklistRule(movePattern, moveNote)
 			toastMsg = fmt.Sprintf("已将 %s 移至黑名单", movePattern)
 		}
-		s.ruleEditIndex = -1
+		s.resetRuleEditState()
 		dirty = true
 	}
 
@@ -619,16 +635,94 @@ func (s *Shell) renderProcessRuleListPane(c *ui.Context, isBlacklist bool) {
 		s.cfg.Normalize()
 		s.exclusionsEdit = s.cfg.ExclusionsCSV()
 		if !s.saveConfigOrToast() {
-			c.Toast(s.pendingToast)
-			s.pendingToast = ""
+			if s.pendingToast != "" {
+				c.Toast(s.pendingToast)
+				s.pendingToast = ""
+			}
 		} else if toastMsg != "" {
 			c.Toast(toastMsg)
 		}
 		s.gov.ApplyPolicy(s.cfg)
-		s.refreshRuleMatchCache()
+		s.refreshRuleMatchCacheAsync()
 	} else if toastMsg != "" {
 		c.Toast(toastMsg)
 	}
+}
+
+func (s *Shell) resetRuleEditState() {
+	if s.ruleEditIndex >= 0 {
+		s.ruleEditIndex = -1
+		s.rulePatternInput = ""
+		s.ruleNoteInput = ""
+	}
+}
+
+func (s *Shell) saveEditedRule(isBlacklist bool, editIdx int, rawPattern, rawNote string) (bool, string) {
+	listLabel := "白名单"
+	rules := &s.cfg.WhitelistRules
+	if isBlacklist {
+		listLabel = "黑名单"
+		rules = &s.cfg.BlacklistRules
+	}
+	if editIdx < 0 || editIdx >= len(*rules) {
+		return false, ""
+	}
+	pats := config.ParseRuleLines(rawPattern)
+	if len(pats) == 0 {
+		return false, "请输入有效的进程名或通配符规则"
+	}
+	for _, p := range pats {
+		for i, existing := range *rules {
+			if i != editIdx && strings.EqualFold(existing.Pattern, p) {
+				return false, fmt.Sprintf("%s中已存在规则: %s", listLabel, p)
+			}
+		}
+	}
+
+	wasEnabled := (*rules)[editIdx].Enabled
+	note := strings.TrimSpace(rawNote)
+	replacements := make([]config.ProcessRule, 0, len(pats))
+	for _, p := range pats {
+		replacements = append(replacements, config.ProcessRule{
+			Pattern: p,
+			Enabled: wasEnabled,
+			Note:    note,
+		})
+	}
+
+	updated := make([]config.ProcessRule, 0, len(*rules)-1+len(replacements))
+	updated = append(updated, (*rules)[:editIdx]...)
+	updated = append(updated, replacements...)
+	updated = append(updated, (*rules)[editIdx+1:]...)
+	*rules = updated
+
+	// Keep Whitelist and Blacklist mutually exclusive across edited targets.
+	opposite := &s.cfg.BlacklistRules
+	if isBlacklist {
+		opposite = &s.cfg.WhitelistRules
+	}
+	if len(*opposite) > 0 {
+		patSet := make(map[string]struct{}, len(pats))
+		for _, p := range pats {
+			patSet[strings.ToLower(p)] = struct{}{}
+		}
+		kept := make([]config.ProcessRule, 0, len(*opposite))
+		for _, r := range *opposite {
+			if _, conflict := patSet[strings.ToLower(r.Pattern)]; !conflict {
+				kept = append(kept, r)
+			}
+		}
+		*opposite = kept
+	}
+	s.cfg.CustomExclusions = nil
+
+	s.ruleEditIndex = -1
+	s.rulePatternInput = ""
+	s.ruleNoteInput = ""
+	if len(pats) == 1 {
+		return true, fmt.Sprintf("已更新%s规则: %s", listLabel, pats[0])
+	}
+	return true, fmt.Sprintf("已更新并拆分为 %d 条%s规则", len(pats), listLabel)
 }
 
 func (s *Shell) renderMemoryCapsRulePane(c *ui.Context) {
@@ -729,7 +823,7 @@ func (s *Shell) renderMemoryCapsRulePane(c *ui.Context) {
 			ui.Text(c, modeHint).FontSize(11.5).TextColor(t.TextMuted).Grow(1).Shrink(1).SingleLine()
 
 			if iconLabelButton(c, icoLayers, "选择运行进程", false).Padding(4, 10).Clicked() {
-				s.refreshRuleMatchCache()
+				s.refreshRuleMatchCacheAsync()
 				s.capPickerQuery = ""
 				s.capPickerModal = true
 			}
@@ -862,7 +956,7 @@ func (s *Shell) renderMemoryCapsRulePane(c *ui.Context) {
 				ui.Text(c, "选择运行中进程设置内存限额").FontSize(14).FontWeight(600)
 				ui.Spacer(c)
 				if iconLabelButton(c, icoRefresh, "", false).Padding(4, 7).Tooltip("刷新进程列表").Clicked() {
-					s.refreshRuleMatchCache()
+					s.refreshRuleMatchCacheAsync()
 				}
 			})
 
@@ -965,13 +1059,15 @@ func (s *Shell) renderMemoryCapsRulePane(c *ui.Context) {
 	if dirty {
 		s.cfg.Normalize()
 		if !s.saveConfigOrToast() {
-			c.Toast(s.pendingToast)
-			s.pendingToast = ""
+			if s.pendingToast != "" {
+				c.Toast(s.pendingToast)
+				s.pendingToast = ""
+			}
 		} else if toastMsg != "" {
 			c.Toast(toastMsg)
 		}
 		s.gov.ApplyPolicy(s.cfg)
-		s.refreshRuleMatchCache()
+		s.refreshRuleMatchCacheAsync()
 		s.cappedCount = s.extGuard.ActiveCapCount()
 	} else if toastMsg != "" {
 		c.Toast(toastMsg)
@@ -1062,8 +1158,10 @@ func (s *Shell) renderCoreWhitelistPane(c *ui.Context, items []engine.CoreWhitel
 	if dirty {
 		s.cfg.Normalize()
 		if !s.saveConfigOrToast() {
-			c.Toast(s.pendingToast)
-			s.pendingToast = ""
+			if s.pendingToast != "" {
+				c.Toast(s.pendingToast)
+				s.pendingToast = ""
+			}
 		} else if toastMsg != "" {
 			c.Toast(toastMsg)
 		}

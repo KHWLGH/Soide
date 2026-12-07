@@ -85,3 +85,58 @@ func TestRenderAppIconPNG(t *testing.T) {
 		t.Fatalf("app icon size = %dx%d, want 64x64", img.Bounds().Dx(), img.Bounds().Dy())
 	}
 }
+
+func TestRenderDynamicTrayPNGThresholdsNoClampInversion(t *testing.T) {
+	cases := []struct {
+		warnIn   int
+		dangerIn int
+		wantWarn int
+		wantDang int
+	}{
+		{88, 85, 88, 93},
+		{88, 88, 88, 93},
+		{90, 86, 90, 95},
+		{88, 99, 88, 93},
+		{95, 70, 70, 85},
+		{50, 60, 50, 60},
+		{86, 95, 86, 95},
+	}
+	for _, tc := range cases {
+		gotW, gotD := normalizeTrayThresholds(tc.warnIn, tc.dangerIn)
+		if gotW != tc.wantWarn || gotD != tc.wantDang {
+			t.Fatalf("normalizeTrayThresholds(%d, %d) = (%d, %d), want (%d, %d)",
+				tc.warnIn, tc.dangerIn, gotW, gotD, tc.wantWarn, tc.wantDang)
+		}
+		if gotD < gotW+5 {
+			t.Fatalf("threshold invariant violated for (%d, %d): danger=%d < warn+5 (%d)",
+				tc.warnIn, tc.dangerIn, gotD, gotW+5)
+		}
+	}
+
+	// Verify warnPct=88, dangerPct=88 normalizes to (88, 93) so 80=normal, 90=warn, 95=danger are distinct.
+	normal := RenderDynamicTrayPNGWithThresholds(true, 80, false, 88, 88)
+	warn := RenderDynamicTrayPNGWithThresholds(true, 90, false, 88, 88)
+	danger := RenderDynamicTrayPNGWithThresholds(true, 95, false, 88, 88)
+	defaultDanger90 := RenderDynamicTrayPNGWithThresholds(true, 90, false, 70, 85)
+
+	for name, raw := range map[string][]byte{
+		"normal":          normal,
+		"warn":            warn,
+		"danger":          danger,
+		"defaultDanger90": defaultDanger90,
+	} {
+		img, err := png.Decode(bytes.NewReader(raw))
+		if err != nil {
+			t.Fatalf("%s png invalid: %v", name, err)
+		}
+		if img.Bounds().Dx() != 64 || img.Bounds().Dy() != 64 {
+			t.Fatalf("%s size = %dx%d, want 64x64", name, img.Bounds().Dx(), img.Bounds().Dy())
+		}
+	}
+	if bytes.Equal(normal, warn) || bytes.Equal(warn, danger) || bytes.Equal(normal, danger) {
+		t.Fatal("rendered tray icons did not stay distinct across normal/warn/danger with warnPct > 85")
+	}
+	if bytes.Equal(warn, defaultDanger90) {
+		t.Fatal("memLoadPct=90 with warnPct=88 unexpectedly matched default danger rendering at 85%")
+	}
+}

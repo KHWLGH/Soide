@@ -285,7 +285,7 @@ var capPresetCatalog = []presetCategory{
 }
 
 func (s *Shell) openPresetCenter(mode int) {
-	s.refreshRuleMatchCache()
+	s.refreshRuleMatchCacheAsync()
 	s.presetModalMode = mode // 0=白名单, 1=黑名单, 2=内存限额
 	s.presetCatIndex = 0
 	s.presetSearch = ""
@@ -356,7 +356,7 @@ func (s *Shell) renderPresetCenterModal(c *ui.Context) {
 				}
 
 				if iconLabelButton(c, icoRefresh, "", false).Padding(5, 8).Tooltip("重新扫描本机正在运行的进程").Clicked() {
-					s.refreshRuleMatchCache()
+					s.refreshRuleMatchCacheAsync()
 				}
 			})
 
@@ -601,6 +601,7 @@ func (s *Shell) renderPresetCenterModal(c *ui.Context) {
 						}
 					}
 					s.presetSelected = make(map[string]bool)
+					s.resetRuleEditState()
 					dirty = true
 					modeName := "白名单"
 					if s.presetModalMode == 1 {
@@ -618,12 +619,14 @@ func (s *Shell) renderPresetCenterModal(c *ui.Context) {
 		s.cfg.Normalize()
 		s.exclusionsEdit = s.cfg.ExclusionsCSV()
 		if !s.saveConfigOrToast() {
-			c.Toast(s.pendingToast)
-			s.pendingToast = ""
+			if s.pendingToast != "" {
+				c.Toast(s.pendingToast)
+				s.pendingToast = ""
+			}
 		} else if toastMsg != "" {
 			c.Toast(toastMsg)
 		}
 		s.gov.ApplyPolicy(s.cfg)
-		s.refreshRuleMatchCache()
+		s.refreshRuleMatchCacheAsync()
 	}
 }

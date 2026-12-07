@@ -42,7 +42,9 @@ func (s *Shell) ToggleTrayFlyout() {
 		return
 	}
 
-	s.refreshFlyoutData()
+	s.flyoutErrMsg = ""
+	s.pendingFlyoutToast = ""
+	s.refreshFlyoutDataAsync()
 
 	fly := mygo.NewFlyout(mygo.FlyoutOptions{
 		Tray:       tray,
@@ -69,6 +71,8 @@ func (s *Shell) ToggleTrayFlyout() {
 			s.flyout = nil
 		}
 		s.mu.Unlock()
+		s.flyoutErrMsg = ""
+		s.pendingFlyoutToast = ""
 	})
 }
 
@@ -90,7 +94,7 @@ func (s *Shell) openMainWindowFromFlyout(targetTab int) {
 				return
 			}
 			if targetTab >= 0 {
-				s.activeTab = targetTab
+				s.setActiveTab(targetTab)
 			}
 			s.OpenOrFocusConsole()
 			s.mu.Lock()
@@ -123,10 +127,17 @@ func (s *Shell) invalidateFlyout() {
 	}
 }
 
+func (s *Shell) refreshFlyoutDataAsync() {
+	s.refreshTelemetryAsync(false, true)
+}
+
 func (s *Shell) refreshFlyoutData() {
-	s.refreshTelemetry(false)
-	snap, err := s.snapshotter.Capture(false)
-	if err != nil {
+	sample := s.collectTelemetrySample(false)
+	s.applyTelemetrySample(sample, false, true)
+}
+
+func (s *Shell) applyFlyoutSnapshot(snap *engine.SystemSnapshot) {
+	if snap == nil {
 		return
 	}
 	s.wslAlive = snap.WSLRunning
@@ -161,7 +172,9 @@ func (s *Shell) refreshFlyoutData() {
 
 func (s *Shell) commitQuickConfigChange() {
 	s.cfg.Normalize()
-	s.saveConfigOrToast()
+	if s.saveConfigOrToast() && s.hasFlyout() {
+		s.flyoutErrMsg = ""
+	}
 	s.gov.ApplyPolicy(s.cfg)
 	s.updateTrayAppearance(true)
 	s.invalidateWindow()
@@ -276,9 +289,14 @@ func (s *Shell) renderTrayFlyout(c *ui.Context) {
 		c.Root().Background(ui.Transparent)
 	}
 
+	if s.pendingFlyoutToast != "" {
+		c.Toast(s.pendingFlyoutToast)
+		s.pendingFlyoutToast = ""
+	}
+
 	if s.powerSnap.DisplayState != winapi.DisplayStateOff {
 		if time.Since(s.lastUIRefresh) >= 1500*time.Millisecond {
-			s.refreshFlyoutData()
+			s.refreshFlyoutDataAsync()
 			s.updateTrayAppearance(false)
 			c.After(1500 * time.Millisecond)
 		} else {
@@ -409,11 +427,17 @@ func (s *Shell) renderTrayFlyout(c *ui.Context) {
 			}).Padding(6, 9).Tooltip("选择单个内存区域立即清理")
 		})
 
-		// Last Clean Result Strip
+		// Last Clean Result Strip & Flyout Action Error Strip
 		if rep := s.lastReport; rep != nil {
 			ui.Row(c).Padding(6, 10).Radius(8).Background(t.Success.Alpha(0.10)).Border(1, t.Success.Alpha(0.24)).AlignItems(ui.Center).Gap(6).Children(func() {
 				ui.Icon(c, icoCheck).Size(13, 13).TextColor(t.Success)
 				ui.Text(c, formatCompactReapSummary(rep)).FontSize(11.5).TextColor(t.Text).Grow(1).Shrink(1).SingleLine()
+			})
+		}
+		if s.flyoutErrMsg != "" {
+			ui.Row(c).Padding(6, 10).Radius(8).Background(t.Danger.Alpha(0.10)).Border(1, t.Danger.Alpha(0.28)).AlignItems(ui.Center).Gap(6).Children(func() {
+				ui.Icon(c, icoAlert).Size(13, 13).TextColor(t.Danger)
+				ui.Text(c, s.flyoutErrMsg).FontSize(11.5).TextColor(t.Danger).Grow(1).Shrink(1).SingleLine()
 			})
 		}
 
@@ -451,26 +475,31 @@ func (s *Shell) renderTrayFlyout(c *ui.Context) {
 						ui.Text(c, fmt.Sprintf("%.0f MB", p.WSMB)).FontSize(11.5).FontWeight(500).TextColor(t.TextMuted).SingleLine()
 						if p.CanMutate {
 							if iconLabelButton(c, icoScissors, "", false).Padding(2, 5).Tooltip("释放闲置内存").Clicked() {
-								if h, err := winapi.OpenVerifiedProcess(p.Key.PID, p.Key.CreateTime); err == nil && h != 0 {
-									_ = winapi.EmptyProcessWorkingSet(h)
-									winapi.CloseHandle(h)
-									_ = winapi.ExecMemoryListCommand(winapi.MemoryPurgeLowPriorityStandbyList)
-									s.refreshFlyoutData()
-									s.invalidateFlyout()
-									s.invalidateWindow()
-								}
+								s.stripProcessWSAsync(p.Key, p.Name, true)
 							}
 							if p.IsDyed {
 								if iconLabelButton(c, icoRotateCcw, "", false).Padding(2, 5).Tooltip("恢复默认优先级").Clicked() {
-									s.ledger.RestoreProcess(p.Key)
-									s.refreshFlyoutData()
+									if !s.ledger.RestoreProcess(p.Key) {
+										msg := fmt.Sprintf("无法恢复 %s（权限不足或已退出）", p.Name)
+										s.flyoutErrMsg = msg
+										c.Toast(msg)
+									} else {
+										s.flyoutErrMsg = ""
+									}
+									s.refreshFlyoutDataAsync()
 									s.invalidateFlyout()
 									s.invalidateWindow()
 								}
 							} else {
 								if iconLabelButton(c, icoLeaf, "", false).Padding(2, 5).Tooltip("设为后台节能").Clicked() {
-									s.ledger.ApplyBackgroundDye(p.Key)
-									s.refreshFlyoutData()
+									if !s.ledger.ApplyBackgroundDye(p.Key) {
+										msg := fmt.Sprintf("无法设置 %s（权限不足或已退出）", p.Name)
+										s.flyoutErrMsg = msg
+										c.Toast(msg)
+									} else {
+										s.flyoutErrMsg = ""
+									}
+									s.refreshFlyoutDataAsync()
 									s.invalidateFlyout()
 									s.invalidateWindow()
 								}

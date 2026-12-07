@@ -87,8 +87,34 @@ const (
 
 type pendingRowAction struct {
 	kind  pendingRowActionKind
+	key   engine.ProcKey
 	row   procRowView
 	capMB int
+}
+
+var (
+	resolveLogPath = config.LogPath
+	resolveDataDir = config.DataDir
+)
+
+type telemetrySample struct {
+	takenAt          time.Time
+	memStatus        winapi.MemoryStatusEx
+	hasMemStatus     bool
+	memList          winapi.SystemMemoryListInformation
+	hasMemList       bool
+	fileCacheInfo    winapi.SystemFileCacheInformation
+	hasFileCache     bool
+	powerSnap        winapi.PowerStateSnapshot
+	overlayMode      int
+	displayHz        uint32
+	fullscreenActive bool
+	dyedCount        int
+	cappedCount      int
+	cleanCount       int
+	freedMB          float64
+	lastReport       *engine.ReapReport
+	snap             *engine.SystemSnapshot
 }
 
 type Shell struct {
@@ -100,6 +126,8 @@ type Shell struct {
 	logger      *log.Logger
 
 	cfgPath     string
+	cfgDir      string
+	logPath     string
 	exePath     string
 	isElevated  bool
 	privWarning string
@@ -108,8 +136,16 @@ type Shell struct {
 	explicitQuit      atomic.Bool
 	reapBusy          atomic.Bool
 	wslBusy           atomic.Bool
+	autostartBusy     atomic.Bool
+	procSnapBusy      atomic.Bool
+	procSnapQueued    atomic.Bool
+	telemetryBusy     atomic.Bool
+	telemetryWantAud  atomic.Bool
+	telemetryWantFly  atomic.Bool
+	ruleCacheBusy     atomic.Bool
 	uiUpdatePending   atomic.Bool
 	trayUpdatePending atomic.Bool
+	activeTabAtomic   atomic.Int32
 	activeHotkey      string
 	lastTrayPct       int
 	lastTrayBat       bool
@@ -122,29 +158,44 @@ type Shell struct {
 	flyout            *mygo.Window
 	uninstallTrayHook func()
 
+	// Testability hooks (nil uses production mygo / winapi implementations).
+	uiRunner             func(fn func())
+	hotkeyRegister       func(acc string, fn func()) error
+	hotkeyUnregister     func(acc string)
+	trayDestroyHook      func(t *mygo.Tray)
+	isAutostartReg       func() bool
+	setAutostartTask     func(enable bool, exePath string) error
+	trimProcessWSHook    func(key engine.ProcKey) error
+	relaunchElevatedHook func(exePath, args string) error
+	notifyDesktopHook    func(title, body string, isAuto bool)
+	activeRuleCapMBHook  func(key engine.ProcKey) (int, int)
+	invalidateWinHook    func()
+
 	// View state (read/mutated strictly on MyGo main thread)
-	activeTab         int // 0=概览, 1=进程, 2=名单, 3=日志, 4=设置
-	sortMode          int
-	lastUIRefresh     time.Time
-	pendingToast      string
-	queuedRowAction   pendingRowAction
-	memStatus         winapi.MemoryStatusEx
-	memList           winapi.SystemMemoryListInformation
-	fileCacheInfo     winapi.SystemFileCacheInformation
-	powerSnap         winapi.PowerStateSnapshot
-	fullscreenActive  bool
-	dyedCount         int
-	cappedCount       int
-	sessionCleanCount int
-	sessionFreedMB    float64
-	wslAlive          bool
-	wslResidentMB     float64
-	autostartEnabled  bool
-	autostartErr      string
-	overlayMode       int
-	displayHz         uint32
-	lastReport        *engine.ReapReport
-	flyoutTopProcs    []topProcSummary
+	activeTab          int // 0=概览, 1=进程, 2=名单, 3=日志, 4=设置
+	sortMode           int
+	lastUIRefresh      time.Time
+	pendingToast       string
+	flyoutErrMsg       string
+	pendingFlyoutToast string
+	queuedRowAction    pendingRowAction
+	memStatus          winapi.MemoryStatusEx
+	memList            winapi.SystemMemoryListInformation
+	fileCacheInfo      winapi.SystemFileCacheInformation
+	powerSnap          winapi.PowerStateSnapshot
+	fullscreenActive   bool
+	dyedCount          int
+	cappedCount        int
+	sessionCleanCount  int
+	sessionFreedMB     float64
+	wslAlive           bool
+	wslResidentMB      float64
+	autostartEnabled   bool
+	autostartErr       string
+	overlayMode        int
+	displayHz          uint32
+	lastReport         *engine.ReapReport
+	flyoutTopProcs     []topProcSummary
 
 	// Zero-allocation fixed ring buffer for Overview memory & P0 sparkline
 	loadHistory [historyRingLen]uint8
@@ -156,6 +207,8 @@ type Shell struct {
 	procFilterMode int // 0=全部, 1=可优化, 2=已节能, 3=白名单, 4=黑名单, 5=限额
 	selectedProc   int
 	selectedKey    engine.ProcKey
+	menuTargetKey  engine.ProcKey
+	menuTargetRow  procRowView
 	filterQuery    string
 	customCapEdit  string
 	allProcs       []procRowView
@@ -214,38 +267,38 @@ func NewShell(
 	if absExe, err := filepath.Abs(exe); err == nil {
 		exe = absExe
 	}
-	autostartOn := winapi.IsAutostartTaskRegistered()
-	if autostartOn && isElevated && exe != "" && !strings.EqualFold(cfg.LastRegisteredExePath, exe) {
-		if winapi.SetAutostartTask(true, exe) == nil {
-			cfg.LastRegisteredExePath = exe
-			if err := cfg.Save(cfgPath); err != nil && logger != nil {
-				logger.Printf("[Config] Failed to persist autostart exe path: %v", err)
-			}
-		}
+	cfgDir := filepath.Dir(cfgPath)
+	var logPath string
+	if cfgDir == "" || cfgDir == "." {
+		cfgDir = resolveDataDir()
+		logPath = filepath.Join(cfgDir, "veilmem.log")
+	} else {
+		logPath = resolveLogPath()
 	}
 	initInterval := "30"
 	if cfg.AutoCleanIntervalMin > 0 {
 		initInterval = fmt.Sprintf("%d", cfg.AutoCleanIntervalMin)
 	}
 	s := &Shell{
-		gov:              gov,
-		snapshotter:      snapshotter,
-		ledger:           ledger,
-		reaper:           reaper,
-		extGuard:         extGuard,
-		logger:           logger,
-		cfgPath:          cfgPath,
-		exePath:          exe,
-		isElevated:       isElevated,
-		privWarning:      privWarning,
-		cfg:              cfg,
-		lastTrayPct:      -1,
-		selectedProc:     -1,
-		ruleEditIndex:    -1,
-		autostartEnabled: autostartOn,
-		exclusionsEdit:   cfg.ExclusionsCSV(),
-		hotkeyEdit:       cfg.GlobalHotkey,
-		intervalMinEdit:  initInterval,
+		gov:             gov,
+		snapshotter:     snapshotter,
+		ledger:          ledger,
+		reaper:          reaper,
+		extGuard:        extGuard,
+		logger:          logger,
+		cfgPath:         cfgPath,
+		cfgDir:          cfgDir,
+		logPath:         logPath,
+		exePath:         exe,
+		isElevated:      isElevated,
+		privWarning:     privWarning,
+		cfg:             cfg,
+		lastTrayPct:     -1,
+		selectedProc:    -1,
+		ruleEditIndex:   -1,
+		exclusionsEdit:  cfg.ExclusionsCSV(),
+		hotkeyEdit:      cfg.GlobalHotkey,
+		intervalMinEdit: initInterval,
 	}
 	s.procTableState.Selected = &s.selectedProc
 	s.procTableState.RoundRows = true
@@ -260,11 +313,122 @@ func NewShell(
 	return s
 }
 
+func (s *Shell) runOnUI(fn func()) {
+	if fn == nil {
+		return
+	}
+	if s.uiRunner != nil {
+		s.uiRunner(fn)
+		return
+	}
+	if mygo.App.IsReady() {
+		mygo.RunOnMain(fn)
+	}
+}
+
+func (s *Shell) setActiveTab(tab int) {
+	s.activeTab = tab
+	s.activeTabAtomic.Store(int32(tab))
+}
+
+func (s *Shell) registerHotkey(acc string, fn func()) error {
+	if s.hotkeyRegister != nil {
+		return s.hotkeyRegister(acc, fn)
+	}
+	return mygo.GlobalShortcut.Register(acc, fn)
+}
+
+func (s *Shell) unregisterHotkey(acc string) {
+	if s.hotkeyUnregister != nil {
+		s.hotkeyUnregister(acc)
+		return
+	}
+	mygo.GlobalShortcut.Unregister(acc)
+}
+
+func (s *Shell) checkAutostartRegistered() bool {
+	if s.isAutostartReg != nil {
+		return s.isAutostartReg()
+	}
+	return winapi.IsAutostartTaskRegistered()
+}
+
+func (s *Shell) applyAutostartTask(enable bool, exePath string) error {
+	if s.setAutostartTask != nil {
+		return s.setAutostartTask(enable, exePath)
+	}
+	return winapi.SetAutostartTask(enable, exePath)
+}
+
+func (s *Shell) trimProcessWS(key engine.ProcKey) error {
+	if s.trimProcessWSHook != nil {
+		return s.trimProcessWSHook(key)
+	}
+	h, err := winapi.OpenVerifiedProcess(key.PID, key.CreateTime)
+	if err != nil || h == 0 {
+		if err != nil {
+			return err
+		}
+		return fmt.Errorf("无法打开进程句柄")
+	}
+	errEmpty := winapi.EmptyProcessWorkingSet(h)
+	winapi.CloseHandle(h)
+	if errEmpty != nil {
+		return errEmpty
+	}
+	_ = winapi.ExecMemoryListCommand(winapi.MemoryPurgeLowPriorityStandbyList)
+	return nil
+}
+
+func (s *Shell) relaunchElevated(exePath, args string) error {
+	if s.relaunchElevatedHook != nil {
+		return s.relaunchElevatedHook(exePath, args)
+	}
+	return winapi.RelaunchElevated(exePath, args)
+}
+
+func (s *Shell) destroyTray() {
+	s.mu.Lock()
+	tray := s.tray
+	s.tray = nil
+	s.mu.Unlock()
+	if tray != nil {
+		if s.trayDestroyHook != nil {
+			s.trayDestroyHook(tray)
+		} else {
+			tray.Destroy()
+		}
+	}
+}
+
+func (s *Shell) cleanupOnQuit() {
+	s.explicitQuit.Store(true)
+	if s.uninstallTrayHook != nil {
+		s.uninstallTrayHook()
+		s.uninstallTrayHook = nil
+	}
+	if s.activeHotkey != "" {
+		s.unregisterHotkey(s.activeHotkey)
+		s.activeHotkey = ""
+	}
+	s.destroyTray()
+	s.gov.Stop()
+}
+
 func (s *Shell) saveConfigOrToast() bool {
 	if err := s.cfg.Save(s.cfgPath); err != nil {
+		msg := fmt.Sprintf("配置保存失败（%v）", err)
 		s.logf("[Config] Save(%s) failed: %v", s.cfgPath, err)
 		if s.hasOpenWindow() {
-			s.pendingToast = fmt.Sprintf("配置保存失败（%v）", err)
+			s.pendingToast = msg
+			s.invalidateWindow()
+		} else {
+			if s.hasFlyout() {
+				s.flyoutErrMsg = msg
+				s.pendingFlyoutToast = msg
+				s.invalidateFlyout()
+			}
+			s.notifyUser("VeilMem · 配置保存失败", msg, false)
 		}
 		return false
 	}
@@ -280,11 +444,18 @@ func (s *Shell) notifyUser(title, body string, isAuto bool) {
 		s.invalidateWindow()
 		return
 	}
+	if s.notifyDesktopHook != nil {
+		s.notifyDesktopHook(title, body, isAuto)
+		return
+	}
 	allow := s.cfg.NotifyOnManualClean
 	if isAuto {
 		allow = s.cfg.NotifyOnAutoClean
 	}
-	if !allow || s.tray == nil {
+	s.mu.Lock()
+	tray := s.tray
+	s.mu.Unlock()
+	if !allow || tray == nil || !mygo.App.IsReady() {
 		return
 	}
 	n := mygo.NewNotification(mygo.NotificationOptions{
@@ -318,17 +489,7 @@ func (s *Shell) Run(forceMinimized bool) error {
 		}
 	})
 
-	mygo.App.OnQuit(func() {
-		s.explicitQuit.Store(true)
-		if s.uninstallTrayHook != nil {
-			s.uninstallTrayHook()
-			s.uninstallTrayHook = nil
-		}
-		if s.activeHotkey != "" {
-			mygo.GlobalShortcut.Unregister(s.activeHotkey)
-		}
-		s.gov.Stop()
-	})
+	mygo.App.OnQuit(s.cleanupOnQuit)
 
 	s.gov.SetOnStateChange(func() {
 		if s.explicitQuit.Load() {
@@ -338,20 +499,29 @@ func (s *Shell) Run(forceMinimized bool) error {
 			return
 		}
 		go func() {
-			mygo.RunOnMain(func() {
-				s.uiUpdatePending.Store(false)
+			defer s.uiUpdatePending.Store(false)
+			if s.explicitQuit.Load() {
+				return
+			}
+			hasWin := s.hasOpenWindow()
+			hasFly := s.hasFlyout()
+			needAudio := hasWin && s.activeTabAtomic.Load() == 1
+			var sample telemetrySample
+			if hasWin || hasFly {
+				sample = s.collectTelemetrySample(needAudio)
+			}
+			s.runOnUI(func() {
 				if s.explicitQuit.Load() {
 					return
 				}
-				hasWin := s.hasOpenWindow()
-				if hasWin {
-					s.refreshTelemetry(s.activeTab == 1)
-					s.updateTrayAppearance(false)
+				winOpen := s.hasOpenWindow()
+				flyOpen := s.hasFlyout()
+				if winOpen || flyOpen {
+					s.applyTelemetrySample(sample, winOpen && s.activeTab == 1, flyOpen)
 					s.invalidateWindow()
-				} else {
-					s.updateTrayAppearance(false)
+					s.invalidateFlyout()
 				}
-				s.invalidateFlyout()
+				s.updateTrayAppearance(false)
 			})
 		}()
 	})
@@ -364,8 +534,8 @@ func (s *Shell) Run(forceMinimized bool) error {
 			return
 		}
 		go func() {
-			mygo.RunOnMain(func() {
-				s.trayUpdatePending.Store(false)
+			defer s.trayUpdatePending.Store(false)
+			s.runOnUI(func() {
 				if s.explicitQuit.Load() {
 					return
 				}
@@ -379,7 +549,7 @@ func (s *Shell) Run(forceMinimized bool) error {
 			return
 		}
 		go func() {
-			mygo.RunOnMain(func() {
+			s.runOnUI(func() {
 				if s.explicitQuit.Load() {
 					return
 				}
@@ -398,7 +568,8 @@ func (s *Shell) Run(forceMinimized bool) error {
 
 		s.initSystemTray()
 		s.rebindGlobalHotkey(s.cfg.GlobalHotkey)
-		s.refreshTelemetry(false)
+		s.refreshAutostartAsync(true)
+		s.refreshTelemetryAsync(false, false)
 		s.updateTrayAppearance(true)
 
 		if !forceMinimized && !s.cfg.StartMinimized {
@@ -421,11 +592,13 @@ func (s *Shell) RequestQuit() {
 func (s *Shell) RelaunchAsAdmin() {
 	if s.exePath == "" {
 		s.pendingToast = "无法定位当前程序路径"
+		s.invalidateWindow()
 		return
 	}
 	waitArg := fmt.Sprintf("-wait-pid %d", os.Getpid())
-	if err := winapi.RelaunchElevated(s.exePath, waitArg); err != nil {
+	if err := s.relaunchElevated(s.exePath, waitArg); err != nil {
 		s.pendingToast = fmt.Sprintf("提权启动已取消或失败: %v", err)
+		s.invalidateWindow()
 		return
 	}
 	s.RequestQuit()
@@ -438,15 +611,22 @@ func (s *Shell) hasOpenWindow() bool {
 	return ok
 }
 
+func (s *Shell) hasFlyout() bool {
+	s.mu.Lock()
+	ok := s.flyout != nil
+	s.mu.Unlock()
+	return ok
+}
+
 func (s *Shell) OpenOrFocusConsole() {
 	s.mu.Lock()
 	existing := s.win
 	s.mu.Unlock()
 
 	if existing != nil {
-		s.refreshTelemetry(s.activeTab == 1)
+		s.refreshTelemetryAsync(s.activeTab == 1, false)
 		if s.activeTab == 2 {
-			s.refreshRuleMatchCache()
+			s.refreshRuleMatchCacheAsync()
 		}
 		existing.Show()
 		existing.Focus()
@@ -454,10 +634,10 @@ func (s *Shell) OpenOrFocusConsole() {
 		return
 	}
 
-	s.autostartEnabled = winapi.IsAutostartTaskRegistered()
-	s.refreshTelemetry(s.activeTab == 1)
+	s.refreshAutostartAsync(false)
+	s.refreshTelemetryAsync(s.activeTab == 1, false)
 	if s.activeTab == 2 {
-		s.refreshRuleMatchCache()
+		s.refreshRuleMatchCacheAsync()
 	}
 
 	win := mygo.NewWindow(mygo.WindowOptions{
@@ -484,11 +664,7 @@ func (s *Shell) OpenOrFocusConsole() {
 		}
 		s.mu.Unlock()
 
-		s.pendingToast = ""
-		s.allProcs = nil
-		s.filteredProcs = nil
-		s.runningProcSummary = nil
-		s.selectedProc = -1
+		s.handleMainWindowClosed()
 
 		time.AfterFunc(200*time.Millisecond, func() {
 			runtime.GC()
@@ -496,6 +672,18 @@ func (s *Shell) OpenOrFocusConsole() {
 			winapi.OptimizeSelfResources()
 		})
 	})
+}
+
+func (s *Shell) handleMainWindowClosed() {
+	s.pendingToast = ""
+	s.allProcs = nil
+	s.filteredProcs = nil
+	s.runningProcSummary = nil
+	s.selectedProc = -1
+	s.selectedKey = engine.ProcKey{}
+	s.menuTargetKey = engine.ProcKey{}
+	s.menuTargetRow = procRowView{}
+	s.customCapEdit = ""
 }
 
 func (s *Shell) closeConsoleToTray() {
@@ -510,7 +698,11 @@ func (s *Shell) closeConsoleToTray() {
 func (s *Shell) invalidateWindow() {
 	s.mu.Lock()
 	w := s.win
+	hook := s.invalidateWinHook
 	s.mu.Unlock()
+	if hook != nil {
+		hook()
+	}
 	if w != nil {
 		w.Invalidate()
 	}
@@ -550,15 +742,15 @@ func (s *Shell) runReapAsync(deep bool, singleLabel string, singleAreas *config.
 		} else {
 			rep, err = s.gov.TriggerManualReap()
 		}
+		sample := s.collectTelemetrySample(s.hasOpenWindow() && s.activeTabAtomic.Load() == 1)
 
-		mygo.RunOnMain(func() {
+		s.runOnUI(func() {
 			if s.explicitQuit.Load() {
 				return
 			}
-			s.refreshTelemetry(s.hasOpenWindow() && s.activeTab == 1)
-			if s.flyout != nil {
-				s.refreshFlyoutData()
-			}
+			winOpen := s.hasOpenWindow()
+			flyOpen := s.hasFlyout()
+			s.applyTelemetrySample(sample, winOpen && s.activeTab == 1, flyOpen)
 			s.updateTrayAppearance(true)
 			if err != nil {
 				s.notifyUser("VeilMem · 清理失败", fmt.Sprintf("清理失败: %v", err), false)
@@ -612,13 +804,16 @@ func (s *Shell) TriggerWSLReliefAsync() {
 	if !s.wslBusy.CompareAndSwap(false, true) {
 		return
 	}
-	var wslThresh float64
-	var onBat bool
-	mygo.RunOnMain(func() {
-		wslThresh = s.cfg.WSLThresholdMB
-		ps := s.gov.CurrentPowerState()
-		onBat = ps.OnBattery || ps.BatterySaverOn
-	})
+	wslThresh := s.cfg.WSLThresholdMB
+	ps := s.gov.CurrentPowerState()
+	onBat := ps.OnBattery || ps.BatterySaverOn
+	if s.uiRunner != nil || mygo.App.IsReady() {
+		s.runOnUI(func() {
+			wslThresh = s.cfg.WSLThresholdMB
+			curPS := s.gov.CurrentPowerState()
+			onBat = curPS.OnBattery || curPS.BatterySaverOn
+		})
+	}
 
 	go func() {
 		defer s.wslBusy.Store(false)
@@ -628,12 +823,15 @@ func (s *Shell) TriggerWSLReliefAsync() {
 			}
 		}()
 		freedMB, executed, err := s.extGuard.ReliefWSL2Cache(s.snapshotter, nil, true, onBat, wslThresh)
+		sample := s.collectTelemetrySample(s.hasOpenWindow() && s.activeTabAtomic.Load() == 1)
 
-		mygo.RunOnMain(func() {
+		s.runOnUI(func() {
 			if s.explicitQuit.Load() {
 				return
 			}
-			s.refreshTelemetry(s.hasOpenWindow() && s.activeTab == 1)
+			winOpen := s.hasOpenWindow()
+			flyOpen := s.hasFlyout()
+			s.applyTelemetrySample(sample, winOpen && s.activeTab == 1, flyOpen)
 			s.updateTrayAppearance(true)
 			if err != nil {
 				s.notifyUser("VeilMem · WSL2", err.Error(), false)
@@ -659,7 +857,9 @@ func (s *Shell) initSystemTray() {
 		s.logf("[Tray] NewTray error: %v", err)
 		return
 	}
+	s.mu.Lock()
 	s.tray = tray
+	s.mu.Unlock()
 
 	tray.OnClick(func() {
 		s.executeTrayAction(s.cfg.TrayLeftClickAction)
@@ -667,7 +867,7 @@ func (s *Shell) initSystemTray() {
 
 	if uninstall, ok := winapi.InstallTrayMiddleClickHook(func() {
 		go func() {
-			mygo.RunOnMain(func() {
+			s.runOnUI(func() {
 				if s.explicitQuit.Load() {
 					return
 				}
@@ -680,7 +880,7 @@ func (s *Shell) initSystemTray() {
 
 	tray.OnRightClick(func() {
 		s.closeTrayFlyout()
-		s.refreshTelemetry(false)
+		s.refreshTelemetryAsync(false, false)
 		menu := s.buildTrayContextMenu()
 		tray.SetMenu(menu)
 		tray.PopUpMenu()
@@ -1031,7 +1231,7 @@ func (s *Shell) buildTrayContextMenu() *mygo.Menu {
 			Label: "白名单 / 黑名单管理",
 			Icon:  menuIconFor(icoShield),
 			Click: func(*mygo.MenuItem, *mygo.Window) {
-				s.activeTab = 2
+				s.setActiveTab(2)
 				s.OpenOrFocusConsole()
 			},
 		},
@@ -1039,7 +1239,7 @@ func (s *Shell) buildTrayContextMenu() *mygo.Menu {
 			Label: "实时活动日志",
 			Icon:  menuIconFor(icoFileText),
 			Click: func(*mygo.MenuItem, *mygo.Window) {
-				s.activeTab = 3
+				s.setActiveTab(3)
 				s.OpenOrFocusConsole()
 			},
 		},
@@ -1149,7 +1349,7 @@ func (s *Shell) buildTrayContextMenu() *mygo.Menu {
 			Label: "关于 VeilMem",
 			Icon:  menuIconFor(icoInfo),
 			Click: func(*mygo.MenuItem, *mygo.Window) {
-				s.activeTab = 5
+				s.setActiveTab(5)
 				s.OpenOrFocusConsole()
 			},
 		},
@@ -1222,23 +1422,121 @@ func (s *Shell) buildTrayTooltip(ms winapi.MemoryStatusEx, ps winapi.PowerStateS
 		ms.MemoryLoad, commitPct, availGB, mode)
 }
 
-func (s *Shell) rebindGlobalHotkey(newKey string) {
+func canonicalHotkey(raw string) string {
+	parts := strings.Split(raw, "+")
+	var mods []string
+	var keys []string
+	for _, p := range parts {
+		tok := strings.ToLower(strings.TrimSpace(p))
+		if tok == "" {
+			continue
+		}
+		switch tok {
+		case "control":
+			tok = "ctrl"
+		case "win", "windows", "meta", "cmd", "command":
+			tok = "super"
+		}
+		switch tok {
+		case "ctrl", "alt", "shift", "super":
+			mods = append(mods, tok)
+		default:
+			keys = append(keys, tok)
+		}
+	}
+	sort.Strings(mods)
+	return strings.Join(append(mods, keys...), "+")
+}
+
+func (s *Shell) rebindGlobalHotkey(newKey string) bool {
 	newKey = strings.TrimSpace(newKey)
-	if s.activeHotkey != "" {
-		mygo.GlobalShortcut.Unregister(s.activeHotkey)
-		s.activeHotkey = ""
-	}
+	prevHotkey := strings.TrimSpace(s.activeHotkey)
 	if newKey == "" {
-		return
+		if prevHotkey != "" {
+			s.unregisterHotkey(prevHotkey)
+			s.activeHotkey = ""
+		}
+		s.hotkeyErr = ""
+		return true
 	}
-	if err := mygo.GlobalShortcut.Register(newKey, func() {
+	if prevHotkey != "" && canonicalHotkey(newKey) == canonicalHotkey(prevHotkey) {
+		s.hotkeyErr = ""
+		s.activeHotkey = newKey
+		return true
+	}
+	if err := s.registerHotkey(newKey, func() {
 		s.TriggerQuickReapAsync()
 	}); err != nil {
 		s.hotkeyErr = fmt.Sprintf("快捷键占用或无效: %v", err)
-	} else {
-		s.hotkeyErr = ""
-		s.activeHotkey = newKey
+		return false
 	}
+	if prevHotkey != "" {
+		s.unregisterHotkey(prevHotkey)
+	}
+	s.hotkeyErr = ""
+	s.activeHotkey = newKey
+	return true
+}
+
+func (s *Shell) refreshAutostartAsync(syncExePath bool) {
+	elevated := s.isElevated
+	exe := s.exePath
+	lastPath := s.cfg.LastRegisteredExePath
+	go func() {
+		registered := s.checkAutostartRegistered()
+		updatedExePath := false
+		if registered && syncExePath && elevated && exe != "" && !strings.EqualFold(lastPath, exe) {
+			if s.applyAutostartTask(true, exe) == nil {
+				updatedExePath = true
+			}
+		}
+		s.runOnUI(func() {
+			if s.explicitQuit.Load() {
+				return
+			}
+			s.autostartEnabled = registered
+			if updatedExePath {
+				s.cfg.LastRegisteredExePath = exe
+				s.saveConfigOrToast()
+			}
+			s.invalidateWindow()
+		})
+	}()
+}
+
+func (s *Shell) setAutostartAsync(target bool) {
+	if !s.autostartBusy.CompareAndSwap(false, true) {
+		return
+	}
+	s.autostartErr = ""
+	exe := s.exePath
+	go func() {
+		err := s.applyAutostartTask(target, exe)
+		s.runOnUI(func() {
+			defer s.autostartBusy.Store(false)
+			if s.explicitQuit.Load() {
+				return
+			}
+			if err != nil {
+				s.autostartErr = fmt.Sprintf("设置失败: %v", err)
+				s.autostartEnabled = !target
+			} else {
+				s.autostartErr = ""
+				s.autostartEnabled = target
+				if target {
+					s.cfg.LastRegisteredExePath = exe
+					s.pendingToast = "已开启开机自启"
+				} else {
+					s.cfg.LastRegisteredExePath = ""
+					s.pendingToast = "已关闭开机自启"
+				}
+				s.cfg.Normalize()
+				s.saveConfigOrToast()
+				s.gov.ApplyPolicy(s.cfg)
+			}
+			s.invalidateWindow()
+		})
+	}()
 }
 
 func (s *Shell) pushHistorySample() {
@@ -1256,44 +1554,169 @@ func (s *Shell) pushHistorySample() {
 	}
 }
 
-func (s *Shell) refreshTelemetry(withProcessList bool) {
-	s.lastUIRefresh = time.Now()
+func (s *Shell) collectTelemetrySample(includeAudio bool) telemetrySample {
+	sample := telemetrySample{
+		takenAt:          time.Now(),
+		powerSnap:        s.gov.CurrentPowerState(),
+		overlayMode:      s.gov.CurrentOverlayMode(),
+		displayHz:        winapi.GetCurrentRefreshRateHz(),
+		fullscreenActive: winapi.IsForegroundFullscreenApp(),
+		dyedCount:        s.ledger.DyedCount(),
+		cappedCount:      s.extGuard.ActiveCapCount(),
+		lastReport:       s.gov.LastReapReport(),
+	}
+	sample.cleanCount, sample.freedMB = s.gov.SessionStats()
 	if ms, err := winapi.QueryGlobalMemoryStatus(); err == nil {
-		s.memStatus = ms
+		sample.memStatus = ms
+		sample.hasMemStatus = true
 	}
 	if ml, err := winapi.QueryMemoryListInfo(); err == nil {
-		s.memList = ml
+		sample.memList = ml
+		sample.hasMemList = true
 	}
 	if fc, err := winapi.QuerySystemFileCache(); err == nil {
-		s.fileCacheInfo = fc
+		sample.fileCacheInfo = fc
+		sample.hasFileCache = true
 	}
-	s.powerSnap = s.gov.CurrentPowerState()
-	s.overlayMode = s.gov.CurrentOverlayMode()
-	s.displayHz = winapi.GetCurrentRefreshRateHz()
-	s.fullscreenActive = winapi.IsForegroundFullscreenApp()
-	s.dyedCount = s.ledger.DyedCount()
-	s.cappedCount = s.extGuard.ActiveCapCount()
-	s.sessionCleanCount, s.sessionFreedMB = s.gov.SessionStats()
-	s.lastReport = s.gov.LastReapReport()
+	if snap, err := s.snapshotter.Capture(includeAudio); err == nil {
+		sample.snap = snap
+	}
+	return sample
+}
+
+func (s *Shell) applyTelemetrySample(sample telemetrySample, buildProcessRows bool, buildFlyoutTop bool) {
+	if !sample.takenAt.IsZero() {
+		s.lastUIRefresh = sample.takenAt
+	} else {
+		s.lastUIRefresh = time.Now()
+	}
+	if sample.hasMemStatus {
+		s.memStatus = sample.memStatus
+	}
+	if sample.hasMemList {
+		s.memList = sample.memList
+	}
+	if sample.hasFileCache {
+		s.fileCacheInfo = sample.fileCacheInfo
+	}
+	s.powerSnap = sample.powerSnap
+	s.overlayMode = sample.overlayMode
+	s.displayHz = sample.displayHz
+	s.fullscreenActive = sample.fullscreenActive
+	s.dyedCount = sample.dyedCount
+	s.cappedCount = sample.cappedCount
+	s.sessionCleanCount = sample.cleanCount
+	s.sessionFreedMB = sample.freedMB
+	s.lastReport = sample.lastReport
 	s.pushHistorySample()
 
-	if withProcessList {
-		s.rebuildProcessRows()
-	} else if snap, err := s.snapshotter.Capture(false); err == nil {
-		s.wslAlive = snap.WSLRunning
-		s.wslResidentMB = float64(snap.WSLPrivateBytes) / (1024 * 1024)
+	if sample.snap != nil {
+		s.wslAlive = sample.snap.WSLRunning
+		s.wslResidentMB = float64(sample.snap.WSLPrivateBytes) / (1024 * 1024)
+		if buildProcessRows {
+			s.applyProcessSnapshot(sample.snap)
+		}
+		if buildFlyoutTop {
+			s.applyFlyoutSnapshot(sample.snap)
+		}
 	}
 }
 
-func (s *Shell) rebuildProcessRows() {
-	if s.selectedProc >= 0 && s.selectedProc < len(s.filteredProcs) {
-		s.selectedKey = s.filteredProcs[s.selectedProc].Key
+func (s *Shell) refreshTelemetryAsync(withProcessList bool, withFlyout bool) {
+	s.lastUIRefresh = time.Now()
+	if withProcessList {
+		s.telemetryWantAud.Store(true)
 	}
+	if withFlyout {
+		s.telemetryWantFly.Store(true)
+	}
+	if !s.telemetryBusy.CompareAndSwap(false, true) {
+		return
+	}
+	go func() {
+		defer s.telemetryBusy.Store(false)
+		for {
+			if s.explicitQuit.Load() {
+				return
+			}
+			wantAud := s.telemetryWantAud.Swap(false)
+			wantFly := s.telemetryWantFly.Swap(false)
+			sample := s.collectTelemetrySample(wantAud)
+			s.runOnUI(func() {
+				if s.explicitQuit.Load() {
+					return
+				}
+				winOpen := s.hasOpenWindow()
+				flyOpen := s.hasFlyout()
+				s.applyTelemetrySample(sample, wantAud && winOpen && s.activeTab == 1, wantFly || flyOpen)
+				s.updateTrayAppearance(false)
+				if winOpen {
+					s.invalidateWindow()
+				}
+				if flyOpen {
+					s.invalidateFlyout()
+				}
+			})
+			if !s.telemetryWantAud.Load() && !s.telemetryWantFly.Load() {
+				return
+			}
+		}
+	}()
+}
 
+func (s *Shell) rebuildProcessRowsAsync() {
+	if !s.procSnapBusy.CompareAndSwap(false, true) {
+		s.procSnapQueued.Store(true)
+		return
+	}
+	go func() {
+		defer s.procSnapBusy.Store(false)
+		for {
+			if s.explicitQuit.Load() {
+				return
+			}
+			s.procSnapQueued.Store(false)
+			snap, err := s.snapshotter.Capture(true)
+			s.runOnUI(func() {
+				if s.explicitQuit.Load() || err != nil || snap == nil {
+					return
+				}
+				s.applyProcessSnapshot(snap)
+				s.invalidateWindow()
+			})
+			if !s.procSnapQueued.Load() {
+				return
+			}
+		}
+	}()
+}
+
+func (s *Shell) refreshTelemetry(withProcessList bool) {
+	sample := s.collectTelemetrySample(withProcessList)
+	s.applyTelemetrySample(sample, withProcessList, false)
+}
+
+func (s *Shell) rebuildProcessRows() {
 	snap, err := s.snapshotter.Capture(true)
 	if err != nil {
 		return
 	}
+	s.applyProcessSnapshot(snap)
+}
+
+func (s *Shell) lookupRuleCapMB(key engine.ProcKey) (int, int) {
+	if s.activeRuleCapMBHook != nil {
+		return s.activeRuleCapMBHook(key)
+	}
+	return s.extGuard.ActiveRuleCapMB(key)
+}
+
+func (s *Shell) applyProcessSnapshot(snap *engine.SystemSnapshot) {
+	if snap == nil {
+		return
+	}
+	s.syncSelectedProcess()
+
 	s.wslAlive = snap.WSLRunning
 	s.wslResidentMB = float64(snap.WSLPrivateBytes) / (1024 * 1024)
 	s.dyedCount = s.ledger.DyedCount()
@@ -1307,7 +1730,11 @@ func (s *Shell) rebuildProcessRows() {
 		privMB := float64(p.PrivateWSBytes) / (1024 * 1024)
 		commitMB := float64(p.CommitBytes) / (1024 * 1024)
 		dyed := s.ledger.IsDyed(p.Key)
-		capMB := s.extGuard.ActiveCapMB(p.Key)
+		wsCapMB, ruleCapMB := s.lookupRuleCapMB(p.Key)
+		capMB := wsCapMB
+		if capMB <= 0 {
+			capMB = ruleCapMB
+		}
 		statusKind := statusMonitor
 		status := "正常"
 
@@ -1352,14 +1779,19 @@ func (s *Shell) rebuildProcessRows() {
 
 		capPct := 0
 		nearCap := false
-		if capMB > 0 {
-			if s.cfg.MemoryCapMode == config.MemoryCapModeHardCommit {
-				capPct = int((commitMB * 100.0) / float64(capMB))
-				nearCap = engine.IsNearCap(p.CommitBytes, capMB)
-			} else {
-				capPct = int((privMB * 100.0) / float64(capMB))
-				nearCap = engine.IsNearCap(p.PrivateWSBytes, capMB)
+		if s.cfg.MemoryCapMode == config.MemoryCapModeHardCommit {
+			commitCapMB := ruleCapMB
+			if commitCapMB <= 0 {
+				commitCapMB = wsCapMB
 			}
+			if commitCapMB > 0 {
+				capMB = commitCapMB
+				capPct = int((commitMB * 100.0) / float64(commitCapMB))
+				nearCap = engine.IsNearCap(p.CommitBytes, commitCapMB)
+			}
+		} else if capMB > 0 {
+			capPct = int((privMB * 100.0) / float64(capMB))
+			nearCap = engine.IsNearCap(p.PrivateWSBytes, capMB)
 		}
 
 		rows = append(rows, procRowView{
@@ -1417,10 +1849,43 @@ func (s *Shell) sortProcessRows(rows []procRowView) {
 	})
 }
 
-func (s *Shell) applyProcessFilter() {
+func (s *Shell) syncSelectedProcess() {
+	var curKey engine.ProcKey
 	if s.selectedProc >= 0 && s.selectedProc < len(s.filteredProcs) {
-		s.selectedKey = s.filteredProcs[s.selectedProc].Key
+		curKey = s.filteredProcs[s.selectedProc].Key
 	}
+	if curKey != s.selectedKey {
+		s.customCapEdit = ""
+		s.selectedKey = curKey
+	}
+}
+
+func (s *Shell) findFilteredProc(key engine.ProcKey) (int, procRowView, bool) {
+	if key.PID == 0 {
+		return -1, procRowView{}, false
+	}
+	for idx, r := range s.filteredProcs {
+		if r.Key == key {
+			return idx, r, true
+		}
+	}
+	return -1, procRowView{}, false
+}
+
+func (s *Shell) findAllProc(key engine.ProcKey) (procRowView, bool) {
+	if key.PID == 0 {
+		return procRowView{}, false
+	}
+	for _, r := range s.allProcs {
+		if r.Key == key {
+			return r, true
+		}
+	}
+	return procRowView{}, false
+}
+
+func (s *Shell) applyProcessFilter() {
+	s.syncSelectedProcess()
 
 	q := strings.ToLower(strings.TrimSpace(s.filterQuery))
 	if q == "" && s.procFilterMode == 0 {
@@ -1468,6 +1933,7 @@ func (s *Shell) applyProcessFilter() {
 		}
 		if s.selectedProc < 0 {
 			s.selectedKey = engine.ProcKey{}
+			s.customCapEdit = ""
 		}
 	}
 }
@@ -1478,9 +1944,8 @@ func (s *Shell) view(c *ui.Context) {
 		c.Root().Background(ui.Transparent)
 	}
 
-	if s.selectedProc >= 0 && s.selectedProc < len(s.filteredProcs) {
-		s.selectedKey = s.filteredProcs[s.selectedProc].Key
-	}
+	s.activeTabAtomic.Store(int32(s.activeTab))
+	s.syncSelectedProcess()
 
 	if s.queuedRowAction.kind != rowActionNone {
 		act := s.queuedRowAction
@@ -1503,9 +1968,9 @@ func (s *Shell) view(c *ui.Context) {
 	if s.powerSnap.DisplayState != winapi.DisplayStateOff {
 		elapsed := time.Since(s.lastUIRefresh)
 		if elapsed >= refreshInterval {
-			s.refreshTelemetry(s.activeTab == 1)
+			s.refreshTelemetryAsync(s.activeTab == 1, false)
 			if s.activeTab == 2 && len(s.runningProcSummary) == 0 {
-				s.refreshRuleMatchCache()
+				s.refreshRuleMatchCacheAsync()
 			}
 			s.updateTrayAppearance(false)
 			c.After(refreshInterval)
@@ -1793,11 +2258,11 @@ func (s *Shell) renderNavItem(c *ui.Context, tabIdx int, icon *ui.SVG, label str
 	})
 
 	if btn.Clicked() && s.activeTab != tabIdx {
-		s.activeTab = tabIdx
+		s.setActiveTab(tabIdx)
 		if tabIdx == 1 {
-			s.rebuildProcessRows()
+			s.rebuildProcessRowsAsync()
 		} else if tabIdx == 2 {
-			s.refreshRuleMatchCache()
+			s.refreshRuleMatchCacheAsync()
 		}
 	}
 }

@@ -3,15 +3,21 @@
 package ui
 
 import (
+	"errors"
 	"image/png"
 	"os"
 	"path/filepath"
+	"reflect"
+	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 	"veilmem/internal/config"
 	"veilmem/internal/engine"
 	"veilmem/internal/winapi"
 
+	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
 )
 
@@ -447,5 +453,690 @@ func TestTrayActionMappingAndIntervalHelpers(t *testing.T) {
 	}
 	if got := formatIntervalDesc(90); got != "每 1 小时 30 分钟自动清理" {
 		t.Fatalf("formatIntervalDesc(90) = %q", got)
+	}
+}
+
+func newTestShell(t *testing.T, cfg config.Config) *Shell {
+	t.Helper()
+	cfg.Normalize()
+	snap := engine.NewSnapshotter()
+	led := engine.NewLedger()
+	reap := engine.NewReaper(snap, led)
+	ext := engine.NewExtGuard(cfg.ProcessMemoryCapsMB)
+	gov := engine.NewGovernor(snap, led, reap, ext, cfg, nil)
+	cfgPath := filepath.Join(t.TempDir(), "config.json")
+	s := NewShell(gov, snap, led, reap, ext, cfg, cfgPath, true, "", nil)
+	s.lastUIRefresh = time.Now()
+	s.uiRunner = func(fn func()) { fn() }
+	s.isAutostartReg = func() bool { return false }
+	s.setAutostartTask = func(bool, string) error { return nil }
+	s.trimProcessWSHook = func(engine.ProcKey) error { return nil }
+	s.hotkeyRegister = func(string, func()) error { return nil }
+	s.hotkeyUnregister = func(string) {}
+	s.trayDestroyHook = func(*mygo.Tray) {}
+	s.relaunchElevatedHook = func(string, string) error { return nil }
+	s.notifyDesktopHook = func(string, string, bool) {}
+	return s
+}
+
+// Covers #10.1: process context menu latches target ProcKey and uses key-scoped menu IDs across reorders.
+func TestProcessContextMenuLatchesProcKeyAcrossReorder(t *testing.T) {
+	cfg := config.Default()
+	s := newTestShell(t, cfg)
+	s.setActiveTab(1)
+
+	chromeKey := engine.ProcKey{PID: 1001, CreateTime: 111}
+	codeKey := engine.ProcKey{PID: 2002, CreateTime: 222}
+	chromeRow := procRowView{
+		Key:        chromeKey,
+		Name:       "chrome.exe",
+		LowerName:  "chrome.exe",
+		PIDStr:     "1001",
+		PrivWSMB:   600,
+		PrivWSStr:  "600.0 MB",
+		CommitMB:   900,
+		CommitStr:  "900 MB",
+		CPUPct:     1.2,
+		CPUStr:     "1.2%",
+		StatusText: "正常",
+	}
+	codeRow := procRowView{
+		Key:        codeKey,
+		Name:       "code.exe",
+		LowerName:  "code.exe",
+		PIDStr:     "2002",
+		PrivWSMB:   400,
+		PrivWSStr:  "400.0 MB",
+		CommitMB:   700,
+		CommitStr:  "700 MB",
+		CPUPct:     0.5,
+		CPUStr:     "0.5%",
+		StatusText: "正常",
+	}
+	s.allProcs = []procRowView{chromeRow, codeRow}
+	s.filteredProcs = []procRowView{chromeRow, codeRow}
+
+	trimmedCh := make(chan engine.ProcKey, 2)
+	s.trimProcessWSHook = func(key engine.ProcKey) error {
+		trimmedCh <- key
+		return nil
+	}
+
+	// Different rows must yield distinct menu IDs even for the same action.
+	if procMenuItemID(chromeKey, "strip") == procMenuItemID(codeKey, "strip") {
+		t.Fatal("procMenuItemID collided for distinct ProcKeys")
+	}
+
+	tt := ui.NewTester(s.view, 980, 640)
+	if err := tt.RightClick("chrome.exe"); err != nil {
+		t.Fatalf("RightClick(chrome.exe) failed: %v", err)
+	}
+	if len(tt.Menu()) == 0 {
+		t.Fatal("expected context menu for chrome.exe")
+	}
+
+	// Simulate background sort/refresh swapping row 0 to code.exe and row 1 to chrome.exe before user picks item.
+	s.allProcs = []procRowView{codeRow, chromeRow}
+	s.filteredProcs = []procRowView{codeRow, chromeRow}
+
+	if err := tt.ChooseMenuItem("释放内存 (chrome.exe)"); err != nil {
+		t.Fatalf("ChooseMenuItem failed: %v", err)
+	}
+	select {
+	case got := <-trimmedCh:
+		if got != chromeKey {
+			t.Fatalf("trimmed key = %+v, want latched chromeKey %+v", got, chromeKey)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for latched process trim")
+	}
+
+	// Even if chrome.exe leaves filteredProcs between queueMenuAction and executeRowAction,
+	// row index 0 (now code.exe) must NOT be targeted.
+	s.filteredProcs = []procRowView{codeRow}
+	s.allProcs = []procRowView{codeRow}
+	s.executeRowAction(pendingRowAction{
+		kind: rowActionStripWS,
+		key:  chromeKey,
+		row:  chromeRow,
+	})
+	select {
+	case got := <-trimmedCh:
+		if got != chromeKey {
+			t.Fatalf("executeRowAction trimmed %+v instead of latched %+v", got, chromeKey)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for executeRowAction trim")
+	}
+}
+
+// Covers #10.2: register new hotkey before unregistering old, and only mark dirty on success.
+func TestGlobalHotkeyAtomicRebindAndSettingsDirtyGuard(t *testing.T) {
+	cfg := config.Default()
+	cfg.GlobalHotkey = "Ctrl+Alt+M"
+	s := newTestShell(t, cfg)
+	if err := cfg.Save(s.cfgPath); err != nil {
+		t.Fatalf("initial Save failed: %v", err)
+	}
+
+	var ops []string
+	failOn := map[string]bool{"Ctrl+Shift+X": true}
+	s.hotkeyRegister = func(acc string, fn func()) error {
+		ops = append(ops, "reg:"+acc)
+		if failOn[acc] {
+			return errors.New("hotkey already in use")
+		}
+		return nil
+	}
+	s.hotkeyUnregister = func(acc string) {
+		ops = append(ops, "unreg:"+acc)
+	}
+
+	if !s.rebindGlobalHotkey("Ctrl+Alt+M") {
+		t.Fatal("initial rebindGlobalHotkey failed")
+	}
+	ops = nil
+
+	// Failed registration must leave previous hotkey registered and active.
+	if s.rebindGlobalHotkey("Ctrl+Shift+X") {
+		t.Fatal("expected rebindGlobalHotkey(Ctrl+Shift+X) to fail")
+	}
+	if s.activeHotkey != "Ctrl+Alt+M" {
+		t.Fatalf("activeHotkey = %q after failure, want Ctrl+Alt+M", s.activeHotkey)
+	}
+	if s.hotkeyErr == "" {
+		t.Fatal("expected hotkeyErr to be set on failure")
+	}
+	if !reflect.DeepEqual(ops, []string{"reg:Ctrl+Shift+X"}) {
+		t.Fatalf("unexpected hotkey ops on failure: %v", ops)
+	}
+
+	// Successful rebind must register new before unregistering old.
+	ops = nil
+	if !s.rebindGlobalHotkey("Ctrl+Alt+N") {
+		t.Fatal("expected rebindGlobalHotkey(Ctrl+Alt+N) to succeed")
+	}
+	if s.activeHotkey != "Ctrl+Alt+N" || s.hotkeyErr != "" {
+		t.Fatalf("unexpected state after rebind success: active=%q err=%q", s.activeHotkey, s.hotkeyErr)
+	}
+	if !reflect.DeepEqual(ops, []string{"reg:Ctrl+Alt+N", "unreg:Ctrl+Alt+M"}) {
+		t.Fatalf("ops order = %v, want [reg:Ctrl+Alt+N unreg:Ctrl+Alt+M]", ops)
+	}
+
+	// renderSettingsTab must not overwrite s.cfg.GlobalHotkey or mark dirty when registration fails.
+	ops = nil
+	s.activeHotkey = "Ctrl+Alt+M"
+	s.cfg.GlobalHotkey = "Ctrl+Alt+M"
+	_ = s.cfg.Save(s.cfgPath)
+	failOn["Ctrl+Shift+X"] = true
+	s.setActiveTab(4)
+	s.hotkeyEdit = "Ctrl+Shift+X"
+
+	tt := ui.NewTester(s.view, 980, 640)
+	if err := tt.Click("应用"); err != nil {
+		t.Fatalf("Click(应用) failed: %v", err)
+	}
+	if s.cfg.GlobalHotkey != "Ctrl+Alt+M" {
+		t.Fatalf("s.cfg.GlobalHotkey mutated on failed registration: %q", s.cfg.GlobalHotkey)
+	}
+	if s.hotkeyErr == "" {
+		t.Fatal("expected s.hotkeyErr after failed Apply in settings")
+	}
+	loaded := config.Load(s.cfgPath)
+	if loaded.GlobalHotkey != "Ctrl+Alt+M" {
+		t.Fatalf("saved config GlobalHotkey = %q, want unchanged Ctrl+Alt+M", loaded.GlobalHotkey)
+	}
+}
+
+// Covers #10.3: OnQuit cleanup destroys and nils s.tray exactly once.
+func TestCleanupOnQuitDestroysAndNilsTray(t *testing.T) {
+	s := newTestShell(t, config.Default())
+	dummyTray := &mygo.Tray{}
+	s.tray = dummyTray
+	s.activeHotkey = "Ctrl+Alt+M"
+
+	var destroyed []*mygo.Tray
+	var unregistered []string
+	uninstallCalls := 0
+	s.trayDestroyHook = func(tr *mygo.Tray) {
+		destroyed = append(destroyed, tr)
+	}
+	s.hotkeyUnregister = func(acc string) {
+		unregistered = append(unregistered, acc)
+	}
+	s.uninstallTrayHook = func() {
+		uninstallCalls++
+	}
+
+	s.cleanupOnQuit()
+	if s.tray != nil {
+		t.Fatal("s.tray was not nilled by cleanupOnQuit")
+	}
+	if len(destroyed) != 1 || destroyed[0] != dummyTray {
+		t.Fatalf("destroyed trays = %v, want [%p]", destroyed, dummyTray)
+	}
+	if len(unregistered) != 1 || unregistered[0] != "Ctrl+Alt+M" || s.activeHotkey != "" {
+		t.Fatalf("hotkey cleanup mismatch: unreg=%v active=%q", unregistered, s.activeHotkey)
+	}
+	if uninstallCalls != 1 || !s.explicitQuit.Load() {
+		t.Fatalf("unexpected uninstallCalls=%d explicitQuit=%v", uninstallCalls, s.explicitQuit.Load())
+	}
+
+	// Second call is safe and does not double-destroy.
+	s.cleanupOnQuit()
+	if len(destroyed) != 1 {
+		t.Fatalf("cleanupOnQuit destroyed tray twice: %d", len(destroyed))
+	}
+}
+
+// Covers #10.4: rowActionLiftCap deletes matching wildcard cap keys from ProcessMemoryCapsMB.
+func TestRowActionLiftCapWildcardRules(t *testing.T) {
+	cfg := config.Default()
+	cfg.ProcessMemoryCapsMB = map[string]int{
+		"msedge*":      1024,
+		"*helper*.exe": 512,
+		"other.exe":    256,
+	}
+	s := newTestShell(t, cfg)
+	key := engine.ProcKey{PID: 3001, CreateTime: 55}
+	s.executeRowAction(pendingRowAction{
+		kind: rowActionLiftCap,
+		key:  key,
+		row: procRowView{
+			Key:       key,
+			Name:      "msedge_helper.exe",
+			LowerName: "msedge_helper.exe",
+			CapMB:     512,
+		},
+	})
+
+	if _, exists := s.cfg.ProcessMemoryCapsMB["msedge*"]; exists {
+		t.Fatal("wildcard rule msedge* was not deleted")
+	}
+	if _, exists := s.cfg.ProcessMemoryCapsMB["*helper*.exe"]; exists {
+		t.Fatal("wildcard rule *helper*.exe was not deleted")
+	}
+	if s.cfg.ProcessMemoryCapsMB["other.exe"] != 256 {
+		t.Fatalf("unrelated rule other.exe affected: %v", s.cfg.ProcessMemoryCapsMB)
+	}
+
+	// Single wildcard match produces descriptive rule toast and persists.
+	cfg2 := config.Default()
+	cfg2.ProcessMemoryCapsMB = map[string]int{"*chrome*": 1536}
+	s2 := newTestShell(t, cfg2)
+	key2 := engine.ProcKey{PID: 3002, CreateTime: 66}
+	s2.executeRowAction(pendingRowAction{
+		kind: rowActionLiftCap,
+		key:  key2,
+		row: procRowView{
+			Key:       key2,
+			Name:      "google_chrome.exe",
+			LowerName: "google_chrome.exe",
+			CapMB:     1536,
+		},
+	})
+	if len(s2.cfg.ProcessMemoryCapsMB) != 0 {
+		t.Fatalf("expected *chrome* rule deleted, remaining: %v", s2.cfg.ProcessMemoryCapsMB)
+	}
+	if !strings.Contains(s2.pendingToast, "*chrome*") {
+		t.Fatalf("expected wildcard pattern in toast, got %q", s2.pendingToast)
+	}
+}
+
+// Covers #10.5: applyProcessSnapshot computes HardCommit capPct and NearCap against ruleCapMB.
+func TestApplyProcessSnapshotHardCommitUsesRuleCapMB(t *testing.T) {
+	cfg := config.Default()
+	cfg.MemoryCapMode = config.MemoryCapModeHardCommit
+	s := newTestShell(t, cfg)
+
+	k1 := engine.ProcKey{PID: 4001, CreateTime: 10}
+	k2 := engine.ProcKey{PID: 4002, CreateTime: 20}
+	s.activeRuleCapMBHook = func(key engine.ProcKey) (int, int) {
+		switch key {
+		case k1:
+			// Simulate large WS cap vs smaller hard-commit rule cap (500 MB)
+			return 2048, 500
+		case k2:
+			return 500, 0
+		default:
+			return 0, 0
+		}
+	}
+
+	snap := &engine.SystemSnapshot{
+		Procs: map[uint32]*engine.ProcEntry{
+			k1.PID: {
+				Key:            k1,
+				Name:           "node.exe",
+				LowerName:      "node.exe",
+				PrivateWSBytes: 100 << 20,
+				CommitBytes:    460 << 20, // 460 / 500 = 92% >= 85% NearCap
+			},
+			k2.PID: {
+				Key:            k2,
+				Name:           "python.exe",
+				LowerName:      "python.exe",
+				PrivateWSBytes: 90 << 20,
+				CommitBytes:    200 << 20, // 200 / 500 = 40%
+			},
+		},
+	}
+	s.applyProcessSnapshot(snap)
+	if len(s.allProcs) != 2 {
+		t.Fatalf("allProcs len = %d, want 2", len(s.allProcs))
+	}
+
+	byKey := map[engine.ProcKey]procRowView{}
+	for _, r := range s.allProcs {
+		byKey[r.Key] = r
+	}
+	if r1 := byKey[k1]; r1.CapMB != 500 || r1.CapPct != 92 || !r1.NearCap {
+		t.Fatalf("k1 HardCommit row mismatch: CapMB=%d CapPct=%d NearCap=%v (want 500, 92, true)", r1.CapMB, r1.CapPct, r1.NearCap)
+	}
+	if r2 := byKey[k2]; r2.CapMB != 500 || r2.CapPct != 40 || r2.NearCap {
+		t.Fatalf("k2 fallback row mismatch: CapMB=%d CapPct=%d NearCap=%v (want 500, 40, false)", r2.CapMB, r2.CapPct, r2.NearCap)
+	}
+}
+
+// Covers #10.6: autostart, process WS trim, and telemetry run off UI thread and marshal back;
+// flyout surfaces trim errors cleanly.
+func TestAsyncOffUIThreadAutostartTrimAndFlyoutErrors(t *testing.T) {
+	oldDataDir := resolveDataDir
+	oldLogPath := resolveLogPath
+	tmpDir := t.TempDir()
+	resolveDataDir = func() string { return tmpDir }
+	resolveLogPath = func() string { return filepath.Join(tmpDir, "veilmem.log") }
+	t.Cleanup(func() {
+		resolveDataDir = oldDataDir
+		resolveLogPath = oldLogPath
+	})
+
+	s := newTestShell(t, config.Default())
+
+	// Async autostart runs Task Scheduler RPC off caller goroutine and marshals via uiRunner.
+	var marshalCount atomic.Int32
+	doneCh := make(chan struct{})
+	s.uiRunner = func(fn func()) {
+		marshalCount.Add(1)
+		fn()
+		select {
+		case <-doneCh:
+		default:
+			close(doneCh)
+		}
+	}
+	var setCalled atomic.Bool
+	s.setAutostartTask = func(enable bool, exePath string) error {
+		setCalled.Store(true)
+		return errors.New("rpc unavailable")
+	}
+	s.autostartEnabled = false
+	s.setAutostartAsync(true)
+	<-doneCh
+	if !setCalled.Load() || marshalCount.Load() == 0 {
+		t.Fatal("setAutostartAsync did not invoke background hook + uiRunner marshal")
+	}
+	if s.autostartErr == "" || s.autostartEnabled {
+		t.Fatalf("expected autostart rollback + err, got enabled=%v err=%q", s.autostartEnabled, s.autostartErr)
+	}
+
+	// Async flyout WS trim runs off caller goroutine and surfaces errors inside flyout view.
+	flyDone := make(chan struct{})
+	s.uiRunner = func(fn func()) {
+		marshalCount.Add(1)
+		fn()
+		select {
+		case <-flyDone:
+		default:
+			close(flyDone)
+		}
+	}
+	s.trimProcessWSHook = func(key engine.ProcKey) error {
+		return errors.New("access denied")
+	}
+	s.stripProcessWSAsync(engine.ProcKey{PID: 88, CreateTime: 1}, "chrome.exe", true)
+	<-flyDone
+	if !strings.Contains(s.flyoutErrMsg, "chrome.exe") {
+		t.Fatalf("expected flyoutErrMsg to surface trim error, got %q", s.flyoutErrMsg)
+	}
+
+	// Flyout renders the error banner visibly.
+	flyTT := ui.NewTester(s.renderTrayFlyout, flyoutWidth, 520)
+	if !flyTT.HasText(s.flyoutErrMsg) {
+		t.Fatalf("tray flyout did not render trim error %q", s.flyoutErrMsg)
+	}
+
+	// Subsequent trim success clears flyoutErrMsg.
+	flyDone2 := make(chan struct{})
+	s.uiRunner = func(fn func()) {
+		fn()
+		select {
+		case <-flyDone2:
+		default:
+			close(flyDone2)
+		}
+	}
+	s.trimProcessWSHook = func(key engine.ProcKey) error { return nil }
+	s.stripProcessWSAsync(engine.ProcKey{PID: 88, CreateTime: 1}, "chrome.exe", true)
+	<-flyDone2
+	if s.flyoutErrMsg != "" {
+		t.Fatalf("expected flyoutErrMsg cleared after success, got %q", s.flyoutErrMsg)
+	}
+
+	// Telemetry refresh runs off UI thread and marshals safely via uiRunner when App isn't running.
+	telDone := make(chan struct{})
+	s.uiRunner = func(fn func()) {
+		fn()
+		select {
+		case <-telDone:
+		default:
+			close(telDone)
+		}
+	}
+	s.refreshTelemetryAsync(false, false)
+	select {
+	case <-telDone:
+	case <-time.After(3 * time.Second):
+		t.Fatal("refreshTelemetryAsync timed out waiting for uiRunner marshal")
+	}
+}
+
+// Covers #10.7: Shell caches logPath and cfgDir once at construction instead of per frame.
+func TestAboutAndSettingsUseCachedLogAndConfigPaths(t *testing.T) {
+	oldDataDir := resolveDataDir
+	oldLogPath := resolveLogPath
+	tmpDir := t.TempDir()
+	wantDir := filepath.Join(tmpDir, "data")
+	wantLog := filepath.Join(wantDir, "cached.log")
+	var dataCalls, logCalls atomic.Int32
+	resolveDataDir = func() string {
+		dataCalls.Add(1)
+		return wantDir
+	}
+	resolveLogPath = func() string {
+		logCalls.Add(1)
+		return wantLog
+	}
+	t.Cleanup(func() {
+		resolveDataDir = oldDataDir
+		resolveLogPath = oldLogPath
+	})
+
+	s := newTestShell(t, config.Default())
+	if dataCalls.Load() != 0 || logCalls.Load() != 1 {
+		t.Fatalf("expected resolver calls == (0,1) for explicit cfgPath, got (%d,%d)", dataCalls.Load(), logCalls.Load())
+	}
+	if s.cfgDir != filepath.Dir(s.cfgPath) || s.logPath != wantLog {
+		t.Fatalf("cached paths mismatch: cfgDir=%q logPath=%q", s.cfgDir, s.logPath)
+	}
+
+	s.setActiveTab(5) // 关于
+	tt := ui.NewTester(s.view, 980, 640)
+	tt.Frame()
+	if !tt.HasText(wantLog) {
+		t.Fatalf("about tab did not show cached logPath %q", wantLog)
+	}
+	s.setActiveTab(4) // 设置
+	tt.Frame()
+	tt.Frame()
+
+	if dataCalls.Load() != 0 || logCalls.Load() != 1 {
+		t.Fatalf("path resolvers called inside render frames: data=%d log=%d", dataCalls.Load(), logCalls.Load())
+	}
+
+	// Empty cfgPath resolves DataDir once at construction and caches it across renders too.
+	cfgFallback := config.Default()
+	cfgFallback.Normalize()
+	snap2 := engine.NewSnapshotter()
+	led2 := engine.NewLedger()
+	reap2 := engine.NewReaper(snap2, led2)
+	ext2 := engine.NewExtGuard(cfgFallback.ProcessMemoryCapsMB)
+	gov2 := engine.NewGovernor(snap2, led2, reap2, ext2, cfgFallback, nil)
+	s2 := NewShell(gov2, snap2, led2, reap2, ext2, cfgFallback, "", true, "", nil)
+	s2.lastUIRefresh = time.Now()
+	if dataCalls.Load() != 1 || logCalls.Load() != 1 {
+		t.Fatalf("expected resolver calls == (1,1) after empty cfgPath NewShell, got (%d,%d)", dataCalls.Load(), logCalls.Load())
+	}
+	if s2.cfgDir != wantDir || s2.logPath != filepath.Join(wantDir, "veilmem.log") {
+		t.Fatalf("fallback cached paths mismatch: cfgDir=%q logPath=%q", s2.cfgDir, s2.logPath)
+	}
+	s2.setActiveTab(5)
+	tt2 := ui.NewTester(s2.view, 980, 640)
+	tt2.Frame()
+	tt2.Frame()
+	if dataCalls.Load() != 1 || logCalls.Load() != 1 {
+		t.Fatalf("fallback path resolvers called inside render frames: data=%d log=%d", dataCalls.Load(), logCalls.Load())
+	}
+}
+
+// Covers #10.8: clearing inputs on subtab switch, resetting edit state on modals, and safe in-place edits.
+func TestRulesViewSubTabClearModalResetAndInPlaceEdit(t *testing.T) {
+	cfg := config.Default()
+	cfg.WhitelistRules = []config.ProcessRule{
+		{Pattern: "a.exe", Enabled: false, Note: "n1"},
+		{Pattern: "b.exe", Enabled: true, Note: "n2"},
+		{Pattern: "c.exe", Enabled: false, Note: "n3"},
+	}
+	cfg.BlacklistRules = []config.ProcessRule{
+		{Pattern: "x.exe", Enabled: true, Note: "blk"},
+	}
+	s := newTestShell(t, cfg)
+
+	// In-place collision keeps ruleEditIndex and rejects change without dropping rule.
+	ok, msg := s.saveEditedRule(false, 0, "b.exe", "dup")
+	if ok || !strings.Contains(msg, "已存在") {
+		t.Fatalf("expected duplicate rejection, got ok=%v msg=%q", ok, msg)
+	}
+	if len(s.cfg.WhitelistRules) != 3 || s.cfg.WhitelistRules[0].Pattern != "a.exe" {
+		t.Fatalf("whitelist mutated after rejected collision edit: %+v", s.cfg.WhitelistRules)
+	}
+
+	// Multi-line in-place edit preserves position and Enabled flag, and clears conflicting opposite rules.
+	s.ruleEditIndex = 1
+	s.rulePatternInput = "x.exe\ny.exe"
+	s.ruleNoteInput = "updated"
+	ok, _ = s.saveEditedRule(false, 1, s.rulePatternInput, s.ruleNoteInput)
+	if !ok {
+		t.Fatal("expected multi-line saveEditedRule to succeed")
+	}
+	gotPats := []string{
+		s.cfg.WhitelistRules[0].Pattern,
+		s.cfg.WhitelistRules[1].Pattern,
+		s.cfg.WhitelistRules[2].Pattern,
+		s.cfg.WhitelistRules[3].Pattern,
+	}
+	if !reflect.DeepEqual(gotPats, []string{"a.exe", "x.exe", "y.exe", "c.exe"}) {
+		t.Fatalf("in-place rule order = %v, want [a.exe x.exe y.exe c.exe]", gotPats)
+	}
+	if !s.cfg.WhitelistRules[1].Enabled || !s.cfg.WhitelistRules[2].Enabled || s.cfg.WhitelistRules[0].Enabled || s.cfg.WhitelistRules[3].Enabled {
+		t.Fatalf("Enabled flags not preserved cleanly: %+v", s.cfg.WhitelistRules)
+	}
+	if len(s.cfg.BlacklistRules) != 0 {
+		t.Fatalf("conflicting blacklist rule x.exe not cleared: %+v", s.cfg.BlacklistRules)
+	}
+	if s.ruleEditIndex != -1 || s.rulePatternInput != "" || s.ruleNoteInput != "" {
+		t.Fatalf("edit state not cleared after save: idx=%d pat=%q note=%q", s.ruleEditIndex, s.rulePatternInput, s.ruleNoteInput)
+	}
+
+	// Preset modal import resets ruleEditIndex and input buffers.
+	s.setActiveTab(2)
+	s.ruleSubTab = 0
+	s.ruleEditIndex = 0
+	s.rulePatternInput = "stale.exe"
+	s.ruleNoteInput = "stale"
+	s.presetModalMode = 0
+	s.presetCatIndex = 0
+	s.presetSelected = map[string]bool{"code.exe": true}
+	s.presetModalOpen = true
+	tt := ui.NewTester(s.view, 980, 640)
+	if err := tt.Click("导入所选 (1)"); err != nil {
+		t.Fatalf("Click(导入所选 (1)) failed: %v", err)
+	}
+	if s.ruleEditIndex != -1 || s.rulePatternInput != "" || s.ruleNoteInput != "" {
+		t.Fatalf("preset modal mutation did not reset edit state: idx=%d pat=%q note=%q", s.ruleEditIndex, s.rulePatternInput, s.ruleNoteInput)
+	}
+	if err := tt.Click("关闭"); err != nil {
+		t.Fatalf("Click(关闭) preset modal failed: %v", err)
+	}
+
+	// Switching ruleSubTab clears rulePatternInput, ruleNoteInput, and ruleEditIndex.
+	s.ruleEditIndex = 0
+	s.rulePatternInput = "unsaved.exe"
+	s.ruleNoteInput = "draft"
+	tt.Frame()
+	if err := tt.Click("黑名单 (0)"); err != nil {
+		t.Fatalf("Click(黑名单 (0)) failed: %v", err)
+	}
+	if s.ruleSubTab != 1 {
+		t.Fatalf("ruleSubTab = %d, want 1", s.ruleSubTab)
+	}
+	if s.ruleEditIndex != -1 || s.rulePatternInput != "" || s.ruleNoteInput != "" {
+		t.Fatalf("subtab switch did not clear rule inputs: idx=%d pat=%q note=%q", s.ruleEditIndex, s.rulePatternInput, s.ruleNoteInput)
+	}
+}
+
+// Covers #10.9: customCapEdit clears on process selection change and on main window close.
+func TestCustomCapEditClearedOnSelectionChangeAndWindowClose(t *testing.T) {
+	s := newTestShell(t, config.Default())
+	s.setActiveTab(1)
+
+	k1 := engine.ProcKey{PID: 101, CreateTime: 1}
+	k2 := engine.ProcKey{PID: 202, CreateTime: 2}
+	s.allProcs = []procRowView{
+		{Key: k1, Name: "alpha.exe", LowerName: "alpha.exe", PIDStr: "101", PrivWSStr: "300.0 MB", CommitStr: "500 MB", CPUStr: "0.2%", StatusText: "正常"},
+		{Key: k2, Name: "beta.exe", LowerName: "beta.exe", PIDStr: "202", PrivWSStr: "200.0 MB", CommitStr: "400 MB", CPUStr: "0.1%", StatusText: "正常"},
+	}
+	s.filteredProcs = s.allProcs
+	s.selectedProc = 0
+	s.selectedKey = k1
+	s.customCapEdit = "512"
+
+	tt := ui.NewTester(s.view, 980, 640)
+	if err := tt.Click("beta.exe"); err != nil {
+		t.Fatalf("Click(beta.exe) failed: %v", err)
+	}
+	if s.selectedKey != k2 {
+		t.Fatalf("selectedKey = %+v, want %+v", s.selectedKey, k2)
+	}
+	if s.customCapEdit != "" {
+		t.Fatalf("customCapEdit = %q after selection change, want empty", s.customCapEdit)
+	}
+
+	s.customCapEdit = "1024"
+	s.handleMainWindowClosed()
+	if s.customCapEdit != "" || s.selectedProc != -1 || s.selectedKey != (engine.ProcKey{}) {
+		t.Fatalf("handleMainWindowClosed did not reset selection/edit state: cap=%q sel=%d key=%+v", s.customCapEdit, s.selectedProc, s.selectedKey)
+	}
+}
+
+// Covers #10.10: saveConfigOrToast calls notifyUser when window is closed,
+// and RelaunchAsAdmin calls invalidateWindow when queuing pendingToast.
+func TestSaveConfigErrorNotifiesWhenWindowClosedAndRelaunchInvalidates(t *testing.T) {
+	s := newTestShell(t, config.Default())
+	// Point cfgPath to an existing directory so os.WriteFile deterministically fails.
+	s.cfgPath = t.TempDir()
+
+	var mu sync.Mutex
+	var notes []string
+	s.notifyDesktopHook = func(title, body string, isAuto bool) {
+		mu.Lock()
+		notes = append(notes, title+": "+body)
+		mu.Unlock()
+	}
+
+	if s.hasOpenWindow() {
+		t.Fatal("expected test shell to start with no open window")
+	}
+	if s.saveConfigOrToast() {
+		t.Fatal("expected saveConfigOrToast to fail for directory cfgPath")
+	}
+	if s.pendingToast != "" {
+		t.Fatalf("pendingToast queued while main window closed: %q", s.pendingToast)
+	}
+	if len(notes) != 1 || !strings.Contains(notes[0], "配置保存失败") {
+		t.Fatalf("expected desktop notification on closed-window save failure, got %v", notes)
+	}
+
+	var invCalls atomic.Int32
+	s.invalidateWinHook = func() {
+		invCalls.Add(1)
+	}
+	s.exePath = `C:\veilmem.exe`
+	s.relaunchElevatedHook = func(exePath, args string) error {
+		return errors.New("uac cancelled")
+	}
+	s.RelaunchAsAdmin()
+	if !strings.Contains(s.pendingToast, "提权启动") {
+		t.Fatalf("expected RelaunchAsAdmin failure toast, got %q", s.pendingToast)
+	}
+	if invCalls.Load() != 1 {
+		t.Fatalf("invalidateWindow calls = %d, want 1", invCalls.Load())
+	}
+
+	s.pendingToast = ""
+	s.exePath = ""
+	s.RelaunchAsAdmin()
+	if !strings.Contains(s.pendingToast, "无法定位当前程序路径") || invCalls.Load() != 2 {
+		t.Fatalf("empty exePath branch failed: toast=%q invCalls=%d", s.pendingToast, invCalls.Load())
 	}
 }

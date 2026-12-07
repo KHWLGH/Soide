@@ -59,6 +59,22 @@ func RenderDynamicTrayPNG(darkBar bool, memLoadPct int, onBattery bool) []byte {
 	return RenderDynamicTrayPNGWithThresholds(darkBar, memLoadPct, onBattery, 70, 85)
 }
 
+func normalizeTrayThresholds(warnPct, dangerPct int) (int, int) {
+	if warnPct < 50 || warnPct > 90 {
+		warnPct = 70
+	}
+	if dangerPct < 60 || dangerPct > 98 {
+		dangerPct = min(98, max(85, warnPct+5))
+	}
+	if dangerPct < warnPct+5 {
+		dangerPct = min(98, max(85, warnPct+5))
+	}
+	if warnPct > dangerPct-5 {
+		warnPct = max(50, dangerPct-5)
+	}
+	return warnPct, dangerPct
+}
+
 // RenderDynamicTrayPNGWithThresholds renders the 64x64 vector tray icon using custom warn/danger thresholds.
 func RenderDynamicTrayPNGWithThresholds(darkBar bool, memLoadPct int, onBattery bool, warnPct int, dangerPct int) []byte {
 	if memLoadPct < 0 {
@@ -66,12 +82,7 @@ func RenderDynamicTrayPNGWithThresholds(darkBar bool, memLoadPct int, onBattery 
 	} else if memLoadPct > 99 {
 		memLoadPct = 99
 	}
-	if warnPct < 50 || warnPct > 90 {
-		warnPct = 70
-	}
-	if dangerPct <= warnPct || dangerPct > 98 {
-		dangerPct = 85
-	}
+	warnPct, dangerPct = normalizeTrayThresholds(warnPct, dangerPct)
 	key := iconCacheKey{darkBar: darkBar, pct: memLoadPct, onBattery: onBattery, warnPct: warnPct, dangerPct: dangerPct}
 
 	iconCacheMu.Lock()

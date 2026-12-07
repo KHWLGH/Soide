@@ -5,10 +5,11 @@ package ui
 import (
 	"fmt"
 	"math"
+	"sort"
 	"strconv"
 	"strings"
 	"veilmem/internal/config"
-	"veilmem/internal/winapi"
+	"veilmem/internal/engine"
 
 	"github.com/egoist/mygo/ui"
 )
@@ -67,7 +68,7 @@ func (s *Shell) renderProcessTab(c *ui.Context) {
 		ui.Spacer(c)
 
 		if iconLabelButton(c, icoRefresh, "刷新", false).Clicked() {
-			s.rebuildProcessRows()
+			s.rebuildProcessRowsAsync()
 		}
 	})
 
@@ -103,13 +104,15 @@ func (s *Shell) renderProcessTab(c *ui.Context) {
 			}
 		}).Grow(1)
 
+		s.syncSelectedProcess()
+
 		// Double-click or press Enter on a row to toggle efficiency mode directly.
 		if tbl.Submitted() && s.selectedProc >= 0 && s.selectedProc < len(s.filteredProcs) {
 			row := s.filteredProcs[s.selectedProc]
 			if row.IsDyed {
-				s.queuedRowAction = pendingRowAction{kind: rowActionRestore, row: row}
+				s.queuedRowAction = pendingRowAction{kind: rowActionRestore, key: row.Key, row: row}
 			} else if !row.IsCoreProtected && !row.InCustomWhitelist && !row.IsDynamicExempt {
-				s.queuedRowAction = pendingRowAction{kind: rowActionDye, row: row}
+				s.queuedRowAction = pendingRowAction{kind: rowActionDye, key: row.Key, row: row}
 			}
 		}
 	})
@@ -141,20 +144,20 @@ func (s *Shell) renderProcessTab(c *ui.Context) {
 			if iconLabelButton(c, icoScissors, "释放", !canMutateWorkingSet).
 				Tooltip("释放选中进程的闲置内存").
 				Clicked() && canMutateWorkingSet {
-				s.queuedRowAction = pendingRowAction{kind: rowActionStripWS, row: selRow}
+				s.queuedRowAction = pendingRowAction{kind: rowActionStripWS, key: selRow.Key, row: selRow}
 			}
 
 			if selRow.IsDyed {
 				if iconLabelButton(c, icoRotateCcw, "恢复", false).
 					Tooltip("恢复默认优先级").
 					Clicked() {
-					s.queuedRowAction = pendingRowAction{kind: rowActionRestore, row: selRow}
+					s.queuedRowAction = pendingRowAction{kind: rowActionRestore, key: selRow.Key, row: selRow}
 				}
 			} else {
 				if iconLabelButton(c, icoLeaf, "节能", !canMutateWorkingSet).
 					Tooltip("降低后台内存与 CPU 优先级").
 					Clicked() && canMutateWorkingSet {
-					s.queuedRowAction = pendingRowAction{kind: rowActionDye, row: selRow}
+					s.queuedRowAction = pendingRowAction{kind: rowActionDye, key: selRow.Key, row: selRow}
 				}
 			}
 
@@ -169,7 +172,7 @@ func (s *Shell) renderProcessTab(c *ui.Context) {
 
 			if selRow.CapMB > 0 && strings.TrimSpace(s.customCapEdit) == "" {
 				if iconLabelButton(c, icoUnlock, "取消限额", false).Clicked() {
-					s.queuedRowAction = pendingRowAction{kind: rowActionLiftCap, row: selRow}
+					s.queuedRowAction = pendingRowAction{kind: rowActionLiftCap, key: selRow.Key, row: selRow}
 				}
 			} else {
 				btnText := "限制内存"
@@ -186,30 +189,30 @@ func (s *Shell) renderProcessTab(c *ui.Context) {
 					if strings.TrimSpace(s.customCapEdit) != "" {
 						s.applyCustomCapInput(selRow)
 					} else {
-						s.queuedRowAction = pendingRowAction{kind: rowActionSetCap, row: selRow, capMB: safeDynamicCapMB(selRow, s.cfg.MemoryCapMode)}
+						s.queuedRowAction = pendingRowAction{kind: rowActionSetCap, key: selRow.Key, row: selRow, capMB: safeDynamicCapMB(selRow, s.cfg.MemoryCapMode)}
 					}
 				}
 			}
 
 			if selRow.InCustomWhitelist {
 				if iconLabelButton(c, icoShield, "移出白名单", false).Clicked() {
-					s.queuedRowAction = pendingRowAction{kind: rowActionRemoveWhitelist, row: selRow}
+					s.queuedRowAction = pendingRowAction{kind: rowActionRemoveWhitelist, key: selRow.Key, row: selRow}
 				}
 			} else {
 				if iconLabelButton(c, icoShieldChk, "白名单", selRow.IsCoreProtected).Clicked() && !selRow.IsCoreProtected {
-					s.queuedRowAction = pendingRowAction{kind: rowActionAddWhitelist, row: selRow}
+					s.queuedRowAction = pendingRowAction{kind: rowActionAddWhitelist, key: selRow.Key, row: selRow}
 				}
 			}
 
 			if selRow.InBlacklist {
 				if iconLabelButton(c, icoRotateCcw, "移出黑名单", false).Clicked() {
-					s.queuedRowAction = pendingRowAction{kind: rowActionRemoveBlacklist, row: selRow}
+					s.queuedRowAction = pendingRowAction{kind: rowActionRemoveBlacklist, key: selRow.Key, row: selRow}
 				}
 			} else {
 				if iconLabelButton(c, icoBan, "黑名单", selRow.IsSystemCore).
 					Tooltip("加入黑名单后无视宽限期，强制节能").
 					Clicked() && !selRow.IsSystemCore {
-					s.queuedRowAction = pendingRowAction{kind: rowActionAddBlacklist, row: selRow}
+					s.queuedRowAction = pendingRowAction{kind: rowActionAddBlacklist, key: selRow.Key, row: selRow}
 				}
 			}
 		}
@@ -287,7 +290,29 @@ func (s *Shell) applyCustomCapInput(selRow procRowView) {
 		}
 	}
 	s.customCapEdit = ""
-	s.queuedRowAction = pendingRowAction{kind: rowActionSetCap, row: selRow, capMB: mb}
+	s.queuedRowAction = pendingRowAction{kind: rowActionSetCap, key: selRow.Key, row: selRow, capMB: mb}
+}
+
+func procMenuItemID(key engine.ProcKey, action string) string {
+	return fmt.Sprintf("proc:%d:%d:%s", key.PID, key.CreateTime, action)
+}
+
+func (s *Shell) queueMenuAction(kind pendingRowActionKind, targetKey engine.ProcKey, latchedRow procRowView, capMB int) {
+	if idx, liveRow, ok := s.findFilteredProc(targetKey); ok {
+		if s.selectedKey != targetKey {
+			s.customCapEdit = ""
+		}
+		s.selectedProc = idx
+		s.selectedKey = targetKey
+		s.queuedRowAction = pendingRowAction{kind: kind, key: targetKey, row: liveRow, capMB: capMB}
+	} else {
+		s.selectedProc = -1
+		s.selectedKey = engine.ProcKey{}
+		s.customCapEdit = ""
+		s.queuedRowAction = pendingRowAction{kind: kind, key: targetKey, row: latchedRow, capMB: capMB}
+	}
+	s.menuTargetKey = engine.ProcKey{}
+	s.menuTargetRow = procRowView{}
 }
 
 func (s *Shell) buildProcessCellMenu(m *ui.Menu, row, col int) {
@@ -295,33 +320,33 @@ func (s *Shell) buildProcessCellMenu(m *ui.Menu, row, col int) {
 		return
 	}
 	item := s.filteredProcs[row]
+	targetKey := item.Key
+	s.menuTargetKey = targetKey
+	s.menuTargetRow = item
 	blockActiveTrim := item.IsCoreProtected || item.InCustomWhitelist || item.IsDynamicExempt
 
 	if m.Item(fmt.Sprintf("释放内存 (%s)", item.Name)).
+		ID(procMenuItemID(targetKey, "strip")).
 		Icon(menuIconFor(icoScissors)).
 		Disabled(blockActiveTrim).
 		Chosen() {
-		s.selectedProc = row
-		s.selectedKey = item.Key
-		s.queuedRowAction = pendingRowAction{kind: rowActionStripWS, row: item}
+		s.queueMenuAction(rowActionStripWS, targetKey, item, 0)
 	}
 
 	if item.IsDyed {
 		if m.Item("恢复默认优先级").
+			ID(procMenuItemID(targetKey, "restore")).
 			Icon(menuIconFor(icoRotateCcw)).
 			Chosen() {
-			s.selectedProc = row
-			s.selectedKey = item.Key
-			s.queuedRowAction = pendingRowAction{kind: rowActionRestore, row: item}
+			s.queueMenuAction(rowActionRestore, targetKey, item, 0)
 		}
 	} else {
 		if m.Item("设为节能模式").
+			ID(procMenuItemID(targetKey, "dye")).
 			Icon(menuIconFor(icoLeaf)).
 			Disabled(blockActiveTrim).
 			Chosen() {
-			s.selectedProc = row
-			s.selectedKey = item.Key
-			s.queuedRowAction = pendingRowAction{kind: rowActionDye, row: item}
+			s.queueMenuAction(rowActionDye, targetKey, item, 0)
 		}
 	}
 
@@ -337,11 +362,10 @@ func (s *Shell) buildProcessCellMenu(m *ui.Menu, row, col int) {
 		minSafeCapMB := int(math.Ceil(item.CommitMB * 1.05))
 
 		if sub.Item("不限制").
+			ID(procMenuItemID(targetKey, "cap:0")).
 			Checked(effectiveCap == 0).
 			Chosen() {
-			s.selectedProc = row
-			s.selectedKey = item.Key
-			s.queuedRowAction = pendingRowAction{kind: rowActionLiftCap, row: item}
+			s.queueMenuAction(rowActionLiftCap, targetKey, item, 0)
 		}
 		sub.Separator()
 
@@ -357,12 +381,11 @@ func (s *Shell) buildProcessCellMenu(m *ui.Menu, row, col int) {
 				label = fmt.Sprintf("%s（低于当前 %.0f MB）", label, item.CommitMB)
 			}
 			if sub.Item(label).
+				ID(procMenuItemID(targetKey, fmt.Sprintf("cap:%d", capVal))).
 				Disabled(item.IsCoreProtected || belowCommit).
 				Checked(effectiveCap == capVal).
 				Chosen() {
-				s.selectedProc = row
-				s.selectedKey = item.Key
-				s.queuedRowAction = pendingRowAction{kind: rowActionSetCap, row: item, capMB: capVal}
+				s.queueMenuAction(rowActionSetCap, targetKey, item, capVal)
 			}
 		}
 
@@ -372,23 +395,21 @@ func (s *Shell) buildProcessCellMenu(m *ui.Menu, row, col int) {
 			dynLabel = fmt.Sprintf("当前 125%% (%d MB)", dynCap)
 		}
 		if sub.Item(dynLabel).
+			ID(procMenuItemID(targetKey, "cap:dyn")).
 			Disabled(item.IsCoreProtected).
 			Chosen() {
-			s.selectedProc = row
-			s.selectedKey = item.Key
-			s.queuedRowAction = pendingRowAction{kind: rowActionSetCap, row: item, capMB: dynCap}
+			s.queueMenuAction(rowActionSetCap, targetKey, item, dynCap)
 		}
 	}).Icon(menuIconFor(icoLock))
 
 	if item.IsWSL {
 		m.Separator()
 		if m.Item("释放 WSL2 内存").
+			ID(procMenuItemID(targetKey, "wsl")).
 			Icon(menuIconFor(icoTerminal)).
 			Disabled(s.wslBusy.Load()).
 			Chosen() {
-			s.selectedProc = row
-			s.selectedKey = item.Key
-			s.queuedRowAction = pendingRowAction{kind: rowActionReliefWSL, row: item}
+			s.queueMenuAction(rowActionReliefWSL, targetKey, item, 0)
 		}
 	}
 
@@ -400,20 +421,18 @@ func (s *Shell) buildProcessCellMenu(m *ui.Menu, row, col int) {
 			rmLabel = fmt.Sprintf("移出白名单 (%s)", item.MatchedRule)
 		}
 		if m.Item(rmLabel).
+			ID(procMenuItemID(targetKey, "wl:remove")).
 			Icon(menuIconFor(icoShield)).
 			Chosen() {
-			s.selectedProc = row
-			s.selectedKey = item.Key
-			s.queuedRowAction = pendingRowAction{kind: rowActionRemoveWhitelist, row: item}
+			s.queueMenuAction(rowActionRemoveWhitelist, targetKey, item, 0)
 		}
 	} else {
 		if m.Item("加入白名单").
+			ID(procMenuItemID(targetKey, "wl:add")).
 			Icon(menuIconFor(icoShieldChk)).
 			Disabled(item.IsCoreProtected).
 			Chosen() {
-			s.selectedProc = row
-			s.selectedKey = item.Key
-			s.queuedRowAction = pendingRowAction{kind: rowActionAddWhitelist, row: item}
+			s.queueMenuAction(rowActionAddWhitelist, targetKey, item, 0)
 		}
 	}
 
@@ -423,43 +442,95 @@ func (s *Shell) buildProcessCellMenu(m *ui.Menu, row, col int) {
 			rmLabel = fmt.Sprintf("移出黑名单 (%s)", item.MatchedRule)
 		}
 		if m.Item(rmLabel).
+			ID(procMenuItemID(targetKey, "bl:remove")).
 			Icon(menuIconFor(icoRotateCcw)).
 			Chosen() {
-			s.selectedProc = row
-			s.selectedKey = item.Key
-			s.queuedRowAction = pendingRowAction{kind: rowActionRemoveBlacklist, row: item}
+			s.queueMenuAction(rowActionRemoveBlacklist, targetKey, item, 0)
 		}
 	} else {
 		if m.Item("加入黑名单（强制节能）").
+			ID(procMenuItemID(targetKey, "bl:add")).
 			Icon(menuIconFor(icoBan)).
 			Disabled(item.IsSystemCore).
 			Chosen() {
-			s.selectedProc = row
-			s.selectedKey = item.Key
-			s.queuedRowAction = pendingRowAction{kind: rowActionAddBlacklist, row: item}
+			s.queueMenuAction(rowActionAddBlacklist, targetKey, item, 0)
 		}
 	}
 }
 
+func (s *Shell) stripProcessWSAsync(key engine.ProcKey, name string, fromFlyout bool) {
+	go func() {
+		err := s.trimProcessWS(key)
+		sample := s.collectTelemetrySample(s.hasOpenWindow() && s.activeTabAtomic.Load() == 1)
+		s.runOnUI(func() {
+			if s.explicitQuit.Load() {
+				return
+			}
+			winOpen := s.hasOpenWindow()
+			flyOpen := s.hasFlyout()
+			s.applyTelemetrySample(sample, winOpen && s.activeTab == 1, flyOpen)
+			if err != nil {
+				msg := fmt.Sprintf("无法释放 %s 内存（权限不足或已退出）", name)
+				if fromFlyout {
+					s.flyoutErrMsg = msg
+					if flyOpen {
+						s.pendingFlyoutToast = msg
+					} else {
+						s.notifyUser("VeilMem · 释放失败", msg, false)
+					}
+				}
+				if !fromFlyout || winOpen {
+					s.pendingToast = msg
+				}
+			} else {
+				msg := fmt.Sprintf("已释放 %s 闲置内存", name)
+				if fromFlyout {
+					s.flyoutErrMsg = ""
+					if flyOpen {
+						s.pendingFlyoutToast = msg
+					} else if !winOpen {
+						s.notifyUser("VeilMem", msg, false)
+					}
+				}
+				if !fromFlyout || winOpen {
+					s.pendingToast = msg
+				}
+			}
+			s.updateTrayAppearance(false)
+			if winOpen {
+				s.invalidateWindow()
+			}
+			if flyOpen {
+				s.invalidateFlyout()
+			}
+		})
+	}()
+}
+
 func (s *Shell) executeRowAction(act pendingRowAction) {
+	targetKey := act.key
+	if targetKey.PID == 0 {
+		targetKey = act.row.Key
+	}
 	row := act.row
+	if idx, liveRow, ok := s.findFilteredProc(targetKey); ok {
+		row = liveRow
+		if s.selectedKey != targetKey {
+			s.customCapEdit = ""
+		}
+		s.selectedProc = idx
+		s.selectedKey = targetKey
+	} else if allRow, okAll := s.findAllProc(targetKey); okAll {
+		row = allRow
+	}
 	switch act.kind {
 	case rowActionStripWS:
-		h, err := winapi.OpenVerifiedProcess(row.Key.PID, row.Key.CreateTime)
-		if err != nil || h == 0 {
-			s.pendingToast = fmt.Sprintf("无法释放 %s 内存（权限不足或已退出）", row.Name)
-			return
-		}
-		_ = winapi.EmptyProcessWorkingSet(h)
-		winapi.CloseHandle(h)
-		_ = winapi.ExecMemoryListCommand(winapi.MemoryPurgeLowPriorityStandbyList)
-		s.pendingToast = fmt.Sprintf("已释放 %s 闲置内存", row.Name)
-		s.rebuildProcessRows()
+		s.stripProcessWSAsync(row.Key, row.Name, false)
 
 	case rowActionDye:
 		if s.ledger.ApplyBackgroundDye(row.Key) {
 			s.pendingToast = fmt.Sprintf("已将 %s 设为节能模式", row.Name)
-			s.rebuildProcessRows()
+			s.rebuildProcessRowsAsync()
 		} else {
 			s.pendingToast = fmt.Sprintf("无法设置 %s（权限不足或已退出）", row.Name)
 		}
@@ -467,7 +538,7 @@ func (s *Shell) executeRowAction(act pendingRowAction) {
 	case rowActionRestore:
 		if s.ledger.RestoreProcess(row.Key) {
 			s.pendingToast = fmt.Sprintf("已恢复 %s 默认优先级", row.Name)
-			s.rebuildProcessRows()
+			s.rebuildProcessRowsAsync()
 		}
 
 	case rowActionSetCap:
@@ -488,16 +559,33 @@ func (s *Shell) executeRowAction(act pendingRowAction) {
 				s.pendingToast = fmt.Sprintf("已限制 %s 最大内存为 %d MB", row.Name, act.capMB)
 			}
 		}
-		s.rebuildProcessRows()
+		s.rebuildProcessRowsAsync()
 
 	case rowActionLiftCap:
-		s.extGuard.LiftCapsByName(row.LowerName)
-		delete(s.cfg.ProcessMemoryCapsMB, row.LowerName)
+		var matchedPats []string
+		for pat := range s.cfg.ProcessMemoryCapsMB {
+			if config.MatchProcessPattern(pat, row.LowerName) {
+				matchedPats = append(matchedPats, pat)
+			}
+		}
+		sort.Strings(matchedPats)
+		if len(matchedPats) == 0 {
+			s.extGuard.LiftCapsByName(row.LowerName)
+		} else {
+			for _, pat := range matchedPats {
+				s.extGuard.LiftCapsByName(pat)
+				delete(s.cfg.ProcessMemoryCapsMB, pat)
+			}
+		}
 		if s.saveConfigOrToast() {
-			s.pendingToast = fmt.Sprintf("已取消 %s 的内存限额", row.Name)
+			if len(matchedPats) == 1 && matchedPats[0] != row.LowerName {
+				s.pendingToast = fmt.Sprintf("已取消 %s 的内存限额（规则 %s）", row.Name, matchedPats[0])
+			} else {
+				s.pendingToast = fmt.Sprintf("已取消 %s 的内存限额", row.Name)
+			}
 		}
 		s.gov.ApplyPolicy(s.cfg)
-		s.rebuildProcessRows()
+		s.rebuildProcessRowsAsync()
 
 	case rowActionAddWhitelist:
 		s.cfg.AddWhitelistRule(row.LowerName, "")
@@ -507,7 +595,7 @@ func (s *Shell) executeRowAction(act pendingRowAction) {
 			s.pendingToast = fmt.Sprintf("已将 %s 加入白名单", row.Name)
 		}
 		s.gov.ApplyPolicy(s.cfg)
-		s.rebuildProcessRows()
+		s.rebuildProcessRowsAsync()
 
 	case rowActionRemoveWhitelist:
 		targetPat := row.LowerName
@@ -520,7 +608,7 @@ func (s *Shell) executeRowAction(act pendingRowAction) {
 			s.pendingToast = fmt.Sprintf("已将 %s 移出白名单", targetPat)
 		}
 		s.gov.ApplyPolicy(s.cfg)
-		s.rebuildProcessRows()
+		s.rebuildProcessRowsAsync()
 
 	case rowActionAddBlacklist:
 		s.cfg.AddBlacklistRule(row.LowerName, "")
@@ -529,7 +617,7 @@ func (s *Shell) executeRowAction(act pendingRowAction) {
 			s.pendingToast = fmt.Sprintf("已将 %s 加入黑名单（强制节能）", row.Name)
 		}
 		s.gov.ApplyPolicy(s.cfg)
-		s.rebuildProcessRows()
+		s.rebuildProcessRowsAsync()
 
 	case rowActionRemoveBlacklist:
 		targetPat := row.LowerName
@@ -542,7 +630,7 @@ func (s *Shell) executeRowAction(act pendingRowAction) {
 			s.pendingToast = fmt.Sprintf("已将 %s 移出黑名单", targetPat)
 		}
 		s.gov.ApplyPolicy(s.cfg)
-		s.rebuildProcessRows()
+		s.rebuildProcessRowsAsync()
 
 	case rowActionReliefWSL:
 		s.TriggerWSLReliefAsync()

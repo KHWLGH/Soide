@@ -4,7 +4,6 @@ package ui
 
 import (
 	"fmt"
-	"path/filepath"
 	"strconv"
 	"strings"
 	"veilmem/internal/config"
@@ -87,21 +86,8 @@ func (s *Shell) renderSettingsTab(c *ui.Context) {
 			// 1. General & Tray
 			settingSection(c, icoRocket, "常规与托盘", func() {
 				settingRow(c, "开机自动启动", "", s.autostartErr, func() {
-					if ui.Switch(c, &s.autostartEnabled).Label("开机自动启动").Changed() {
-						if err := winapi.SetAutostartTask(s.autostartEnabled, s.exePath); err != nil {
-							s.autostartErr = fmt.Sprintf("设置失败: %v", err)
-							s.autostartEnabled = !s.autostartEnabled
-						} else {
-							s.autostartErr = ""
-							if s.autostartEnabled {
-								s.cfg.LastRegisteredExePath = s.exePath
-								c.Toast("已开启开机自启")
-							} else {
-								s.cfg.LastRegisteredExePath = ""
-								c.Toast("已关闭开机自启")
-							}
-							dirty = true
-						}
+					if ui.Switch(c, &s.autostartEnabled).Label("开机自动启动").Disabled(s.autostartBusy.Load()).Changed() {
+						s.setAutostartAsync(s.autostartEnabled)
 					}
 				})
 
@@ -120,12 +106,15 @@ func (s *Shell) renderSettingsTab(c *ui.Context) {
 						submitted := ui.TextInput(c, &s.hotkeyEdit).Placeholder("Ctrl+Alt+M").Width(140).Submitted()
 						clicked := iconLabelButton(c, icoCheck, "应用", false).Clicked()
 						if submitted || clicked {
-							s.cfg.GlobalHotkey = s.hotkeyEdit
-							s.cfg.Normalize()
-							s.hotkeyEdit = s.cfg.GlobalHotkey
-							s.rebindGlobalHotkey(s.cfg.GlobalHotkey)
-							dirty = true
-							if s.hotkeyErr == "" {
+							candidate := strings.TrimSpace(s.hotkeyEdit)
+							if candidate == "" {
+								candidate = config.Default().GlobalHotkey
+							}
+							if s.rebindGlobalHotkey(candidate) {
+								s.cfg.GlobalHotkey = candidate
+								s.cfg.Normalize()
+								s.hotkeyEdit = s.cfg.GlobalHotkey
+								dirty = true
 								c.Toast(fmt.Sprintf("快捷键已设为 %s", s.cfg.GlobalHotkey))
 							}
 						}
@@ -518,16 +507,16 @@ func (s *Shell) renderSettingsTab(c *ui.Context) {
 					len(s.cfg.WhitelistRules), len(s.cfg.BlacklistRules), len(s.cfg.ProcessMemoryCapsMB))
 				settingRow(c, "白名单 / 黑名单与限额管理", ruleSummary, "", func() {
 					if iconLabelButton(c, icoShieldChk, "打开名单管理", false).Clicked() {
-						s.activeTab = 2
-						s.refreshRuleMatchCache()
+						s.setActiveTab(2)
+						s.refreshRuleMatchCacheAsync()
 					}
 				})
 
 				ui.Divider(c)
 
-				settingRow(c, "配置与日志目录", filepath.Dir(s.cfgPath), "", func() {
+				settingRow(c, "配置与日志目录", s.cfgDir, "", func() {
 					if iconLabelButton(c, icoFolder, "打开", false).Clicked() {
-						if err := winapi.OpenFolderInExplorer(filepath.Dir(s.cfgPath)); err != nil {
+						if err := winapi.OpenFolderInExplorer(s.cfgDir); err != nil {
 							c.Toast(fmt.Sprintf("打开失败: %v", err))
 						}
 					}
@@ -556,9 +545,13 @@ func (s *Shell) renderSettingsTab(c *ui.Context) {
 		s.cfg.DisabledCoreWhitelist = keepDisCore
 		s.cfg.ProcessMemoryCapsMB = keepCaps
 		s.cfg.LastRegisteredExePath = keepPath
-		s.hotkeyEdit = s.cfg.GlobalHotkey
 		s.intervalMinEdit = "30"
-		s.rebindGlobalHotkey(s.cfg.GlobalHotkey)
+		if s.rebindGlobalHotkey(s.cfg.GlobalHotkey) {
+			s.hotkeyEdit = s.cfg.GlobalHotkey
+		} else if s.activeHotkey != "" {
+			s.cfg.GlobalHotkey = s.activeHotkey
+			s.hotkeyEdit = s.activeHotkey
+		}
 		dirty = true
 		trayVisualDirty = true
 		c.Toast("已恢复默认设置")
@@ -567,8 +560,10 @@ func (s *Shell) renderSettingsTab(c *ui.Context) {
 	if dirty {
 		s.cfg.Normalize()
 		if !s.saveConfigOrToast() {
-			c.Toast(s.pendingToast)
-			s.pendingToast = ""
+			if s.pendingToast != "" {
+				c.Toast(s.pendingToast)
+				s.pendingToast = ""
+			}
 		}
 		s.gov.ApplyPolicy(s.cfg)
 		if trayVisualDirty {

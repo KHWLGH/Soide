@@ -5,7 +5,6 @@ package ui
 import (
 	"fmt"
 	"os"
-	"path/filepath"
 	"runtime"
 	"strings"
 	"veilmem/internal/config"
@@ -27,11 +26,8 @@ func (s *Shell) renderAboutTab(c *ui.Context) {
 	if s.isElevated {
 		elevText = "管理员模式"
 	}
-	logPath := config.LogPath()
-	cfgDir := filepath.Dir(s.cfgPath)
-	if cfgDir == "" || cfgDir == "." {
-		cfgDir = config.DataDir()
-	}
+	logPath := s.logPath
+	cfgDir := s.cfgDir
 
 	ui.Scroll(c).Grow(1).MinHeight(0).FillWidth().Children(func() {
 		ui.Column(c).FillWidth().Gap(12).Children(func() {
