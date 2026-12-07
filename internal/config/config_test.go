@@ -3,9 +3,15 @@
 package config
 
 import (
+	"errors"
+	"math"
+	"os"
 	"path/filepath"
 	"reflect"
+	"sync"
+	"syscall"
 	"testing"
+	"time"
 )
 
 func TestConfigNormalizeAndSaveRoundtrip(t *testing.T) {
@@ -162,5 +168,269 @@ func TestMatchProcessPatternWildcards(t *testing.T) {
 	want := []string{"chrome.exe", "edge.exe", "powertoys.*.exe"}
 	if !reflect.DeepEqual(parsed, want) {
 		t.Fatalf("ParseRuleLines = %v, want %v", parsed, want)
+	}
+}
+
+func resetDataDirCacheForTest(t *testing.T, fn func() string) {
+	t.Helper()
+	orig := resolveDataDir
+	dataDirOnce = sync.Once{}
+	dataDirCached = ""
+	if fn != nil {
+		resolveDataDir = fn
+	}
+	t.Cleanup(func() {
+		resolveDataDir = orig
+		dataDirOnce = sync.Once{}
+		dataDirCached = ""
+	})
+}
+
+func TestDataDirCachedWithSyncOnce(t *testing.T) {
+	calls := 0
+	resetDataDirCacheForTest(t, func() string {
+		calls++
+		return `C:\Temp\VeilMemTestCache`
+	})
+
+	const workers = 16
+	var wg sync.WaitGroup
+	results := make([]string, workers)
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			results[idx] = DataDir()
+		}(i)
+	}
+	wg.Wait()
+
+	if calls != 1 {
+		t.Fatalf("resolveDataDir called %d times, want exactly 1", calls)
+	}
+	for i, got := range results {
+		if got != `C:\Temp\VeilMemTestCache` {
+			t.Fatalf("worker %d got %q, want cached path", i, got)
+		}
+	}
+}
+
+func TestConfigLoadUTF8BOMAndCorruptBackup(t *testing.T) {
+	dir := t.TempDir()
+
+	// 1. Valid UTF-8 BOM config must load cleanly without backing up.
+	bomPath := filepath.Join(dir, "bom.json")
+	bomPayload := append([]byte{0xEF, 0xBB, 0xBF}, []byte(`{"ac_background_eco": false, "whitelist_rules": [{"pattern": "obs64.exe", "enabled": true}]}`)...)
+	if err := os.WriteFile(bomPath, bomPayload, 0644); err != nil {
+		t.Fatalf("WriteFile BOM failed: %v", err)
+	}
+	loadedBOM := Load(bomPath)
+	if loadedBOM.ACBackgroundEco {
+		t.Fatal("expected ACBackgroundEco=false from UTF-8 BOM config")
+	}
+	if len(loadedBOM.WhitelistRules) != 1 || loadedBOM.WhitelistRules[0].Pattern != "obs64.exe" {
+		t.Fatalf("expected obs64.exe rule from UTF-8 BOM config, got %+v", loadedBOM.WhitelistRules)
+	}
+	if _, err := os.Stat(bomPath + ".corrupt"); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("did not expect .corrupt backup for valid BOM config, stat err=%v", err)
+	}
+
+	// 2. Mid-file corrupt JSON must not leave hybrid Default() state and must back up cleanly.
+	corruptPath := filepath.Join(dir, "corrupt.json")
+	corruptJSON := []byte(`{"ac_background_eco": false, "auto_60hz_on_dc": true, "broken": `)
+	if err := os.WriteFile(corruptPath, corruptJSON, 0644); err != nil {
+		t.Fatalf("WriteFile corrupt failed: %v", err)
+	}
+	loadedCorrupt := Load(corruptPath)
+	def := Default()
+	if !loadedCorrupt.ACBackgroundEco || loadedCorrupt.Auto60HzOnDC != def.Auto60HzOnDC {
+		t.Fatalf("expected clean Default() on corrupt JSON, got ACBackgroundEco=%v Auto60HzOnDC=%v",
+			loadedCorrupt.ACBackgroundEco, loadedCorrupt.Auto60HzOnDC)
+	}
+	if backup, err := os.ReadFile(corruptPath + ".corrupt"); err != nil || !reflect.DeepEqual(backup, corruptJSON) {
+		t.Fatalf("expected corrupt backup preserved, err=%v data=%q", err, string(backup))
+	}
+
+	// 3. Type error mid-object must not leave partially unmarshaled fields (clean Default() copy).
+	typeErrPath := filepath.Join(dir, "typeerr.json")
+	if err := os.WriteFile(typeErrPath, []byte(`{"ac_background_eco": false, "tray_warn_pct": "bad"}`), 0644); err != nil {
+		t.Fatalf("WriteFile typeerr failed: %v", err)
+	}
+	loadedTypeErr := Load(typeErrPath)
+	if !loadedTypeErr.ACBackgroundEco || loadedTypeErr.TrayWarnPct != def.TrayWarnPct {
+		t.Fatalf("expected clean Default() on mid-file type error, got ACBackgroundEco=%v TrayWarnPct=%d",
+			loadedTypeErr.ACBackgroundEco, loadedTypeErr.TrayWarnPct)
+	}
+	if _, err := os.Stat(typeErrPath + ".corrupt"); err != nil {
+		t.Fatalf("expected .corrupt backup for typeerr JSON: %v", err)
+	}
+
+	// 4. Root non-object JSON ("null" / array) also treated as corrupt cleanly.
+	nullPath := filepath.Join(dir, "null.json")
+	if err := os.WriteFile(nullPath, []byte("null"), 0644); err != nil {
+		t.Fatalf("WriteFile null failed: %v", err)
+	}
+	loadedNull := Load(nullPath)
+	if !loadedNull.ACBackgroundEco {
+		t.Fatal("expected clean Default() for null root JSON")
+	}
+	if _, err := os.Stat(nullPath + ".corrupt"); err != nil {
+		t.Fatalf("expected .corrupt backup for null JSON: %v", err)
+	}
+}
+
+func TestConfigLoadLegacyEnableMemoryCombineMigration(t *testing.T) {
+	dir := t.TempDir()
+
+	// Legacy config omits "clean_areas" and sets "enable_memory_combine": false.
+	legacyPath := filepath.Join(dir, "legacy.json")
+	if err := os.WriteFile(legacyPath, []byte(`{"enable_memory_combine": false}`), 0644); err != nil {
+		t.Fatalf("WriteFile legacy failed: %v", err)
+	}
+	legacyCfg := Load(legacyPath)
+	if legacyCfg.CleanAreas.CombinePages || legacyCfg.EnableMemoryCombine {
+		t.Fatalf("expected legacy enable_memory_combine=false migrated to CleanAreas.CombinePages=false, got CleanAreas=%v EnableMemoryCombine=%v",
+			legacyCfg.CleanAreas.CombinePages, legacyCfg.EnableMemoryCombine)
+	}
+
+	// Modern config with explicit "clean_areas" keeps CleanAreas.CombinePages authoritative.
+	modernPath := filepath.Join(dir, "modern.json")
+	if err := os.WriteFile(modernPath, []byte(`{"enable_memory_combine": true, "clean_areas": {"working_sets": true, "combine_pages": false}}`), 0644); err != nil {
+		t.Fatalf("WriteFile modern failed: %v", err)
+	}
+	modernCfg := Load(modernPath)
+	if modernCfg.CleanAreas.CombinePages || modernCfg.EnableMemoryCombine {
+		t.Fatalf("expected CleanAreas.CombinePages=false authoritative, got CleanAreas=%v EnableMemoryCombine=%v",
+			modernCfg.CleanAreas.CombinePages, modernCfg.EnableMemoryCombine)
+	}
+}
+
+func TestConfigSaveAtomicRetryAndNoInPlaceTruncate(t *testing.T) {
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "config.json")
+	original := []byte(`{"ac_background_eco": false}`)
+	if err := os.WriteFile(cfgPath, original, 0644); err != nil {
+		t.Fatalf("WriteFile initial failed: %v", err)
+	}
+
+	origRename := renameConfigFile
+	origSleep := saveRetrySleep
+	t.Cleanup(func() {
+		renameConfigFile = origRename
+		saveRetrySleep = origSleep
+	})
+	saveRetrySleep = func(time.Duration) {}
+
+	// 1. Transient Windows sharing errors recover on retry and clean up temp files.
+	attempts := 0
+	renameConfigFile = func(oldpath, newpath string) error {
+		attempts++
+		if attempts <= 2 {
+			return &os.LinkError{Op: "rename", Old: oldpath, New: newpath, Err: winErrSharingViolation}
+		}
+		return os.Rename(oldpath, newpath)
+	}
+	cfg := Default()
+	cfg.ACBackgroundEco = true
+	if err := cfg.Save(cfgPath); err != nil {
+		t.Fatalf("Save with transient sharing violation failed: %v", err)
+	}
+	if attempts != 3 {
+		t.Fatalf("rename attempts = %d, want 3", attempts)
+	}
+	if loaded := Load(cfgPath); !loaded.ACBackgroundEco {
+		t.Fatal("expected updated config persisted after retry")
+	}
+
+	// 2. Permanent rename failure must preserve existing file (NEVER truncate in-place) and delete temp file.
+	if err := os.WriteFile(cfgPath, original, 0644); err != nil {
+		t.Fatalf("WriteFile restore failed: %v", err)
+	}
+	renameConfigFile = func(oldpath, newpath string) error {
+		return &os.LinkError{Op: "rename", Old: oldpath, New: newpath, Err: syscall.ERROR_ACCESS_DENIED}
+	}
+	if err := cfg.Save(cfgPath); err == nil {
+		t.Fatal("expected Save error when rename permanently fails")
+	}
+	after, err := os.ReadFile(cfgPath)
+	if err != nil {
+		t.Fatalf("ReadFile after failed Save failed: %v", err)
+	}
+	if !reflect.DeepEqual(after, original) {
+		t.Fatalf("existing config.json was modified/truncated on failed Save: got %q want %q", string(after), string(original))
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatalf("ReadDir failed: %v", err)
+	}
+	for _, e := range entries {
+		if e.Name() != "config.json" {
+			t.Fatalf("unexpected leftover temp file %q after failed Save", e.Name())
+		}
+	}
+}
+
+func TestConfigNormalizeGraceUpperBoundsAndNaN(t *testing.T) {
+	cfg := Default()
+	cfg.ACGraceSeconds = 1e15
+	cfg.DCGraceSeconds = 1e14
+	cfg.DCLowBatGraceSeconds = 1e13
+	cfg.Normalize()
+
+	if cfg.ACGraceSeconds != maxGraceSeconds || cfg.DCGraceSeconds != maxGraceSeconds || cfg.DCLowBatGraceSeconds != maxGraceSeconds {
+		t.Fatalf("expected grace seconds clamped to %v, got ac=%v dc=%v lowbat=%v",
+			maxGraceSeconds, cfg.ACGraceSeconds, cfg.DCGraceSeconds, cfg.DCLowBatGraceSeconds)
+	}
+
+	// Verify NaN on every float64 field is sanitized cleanly.
+	nanCfg := Default()
+	nan := math.NaN()
+	nanCfg.EcoCPUCeilingPct = nan
+	nanCfg.ACGraceSeconds = nan
+	nanCfg.DCGraceSeconds = nan
+	nanCfg.DCLowBatGraceSeconds = nan
+	nanCfg.DCConservativeAvailPct = nan
+	nanCfg.WSLThresholdMB = nan
+	nanCfg.ISLCStandbyMB = nan
+	nanCfg.ISLCFreeBelowMB = nan
+	nanCfg.Normalize()
+
+	if nanCfg.EcoCPUCeilingPct != 0 ||
+		nanCfg.ACGraceSeconds != 60 ||
+		nanCfg.DCGraceSeconds != 8 ||
+		nanCfg.DCLowBatGraceSeconds != 3 ||
+		nanCfg.DCConservativeAvailPct != 18 ||
+		nanCfg.WSLThresholdMB != 1536 ||
+		nanCfg.ISLCStandbyMB != 4096 ||
+		nanCfg.ISLCFreeBelowMB != 1024 {
+		t.Fatalf("NaN float fields were not sanitized cleanly: %+v", nanCfg)
+	}
+}
+
+func TestConfigDeterministicCapsAndAddWhitelistPreservesLegacy(t *testing.T) {
+	// Colliding keys in ProcessMemoryCapsMB must normalize deterministically across repeated calls.
+	for i := 0; i < 30; i++ {
+		cfg := Default()
+		cfg.ProcessMemoryCapsMB = map[string]int{
+			"Chrome.exe":   1024,
+			"chrome.exe":   2048,
+			" chrome.exe ": 4096,
+		}
+		cfg.Normalize()
+		if got := cfg.ProcessMemoryCapsMB["chrome.exe"]; got != 2048 {
+			t.Fatalf("iteration %d: non-deterministic normalized cap=%d, want 2048 (lexicographically last key \"chrome.exe\")", i, got)
+		}
+	}
+
+	// AddWhitelistRule on unnormalized Config with CustomExclusions must not drop legacy entries.
+	legacy := Config{
+		CustomExclusions: []string{"obs64.exe", "blender.exe"},
+	}
+	if !legacy.AddWhitelistRule("ffmpeg.exe", "CLI") {
+		t.Fatal("AddWhitelistRule returned false")
+	}
+	want := []string{"obs64.exe", "blender.exe", "ffmpeg.exe"}
+	if got := legacy.EnabledWhitelistPatterns(); !reflect.DeepEqual(got, want) {
+		t.Fatalf("EnabledWhitelistPatterns = %v, want %v", got, want)
 	}
 }

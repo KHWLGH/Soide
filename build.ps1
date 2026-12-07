@@ -93,32 +93,66 @@ function ConvertTo-GoRsrcSyso {
     $ms.Dispose()
 }
 
-if (-not (Test-Path ".\go.sum")) {
-    Write-Host "[VeilMem] Resolving go.sum via go mod tidy..." -ForegroundColor Cyan
-    go mod tidy
+$repoRoot = $PSScriptRoot
+if (-not $repoRoot) {
+    $repoRoot = (Get-Location).Path
 }
 
-$sysoPath = ".\cmd\veilmem\veilmem_windows_amd64.syso"
-if ($RebuildRes -or -not (Test-Path $sysoPath)) {
+$goSumPath = Join-Path $repoRoot "go.sum"
+if (-not (Test-Path $goSumPath)) {
+    Write-Host "[VeilMem] Resolving go.sum via go mod tidy..." -ForegroundColor Cyan
+    Push-Location $repoRoot
+    try {
+        go mod tidy
+        if ($LASTEXITCODE -ne 0) {
+            throw "go mod tidy failed with exit code $LASTEXITCODE"
+        }
+    } finally {
+        Pop-Location
+    }
+}
+
+$cmdDir = Join-Path $repoRoot "cmd\veilmem"
+$sysoPath = Join-Path $cmdDir "veilmem_windows_amd64.syso"
+$resInputs = @(
+    (Join-Path $cmdDir "veilmem.rc"),
+    (Join-Path $cmdDir "veilmem.manifest"),
+    (Join-Path $cmdDir "veilmem.ico")
+)
+
+$needsResBuild = $RebuildRes -or -not (Test-Path $sysoPath)
+if (-not $needsResBuild) {
+    $sysoMtime = (Get-Item $sysoPath).LastWriteTimeUtc
+    foreach ($resInput in $resInputs) {
+        if ((Test-Path $resInput) -and ((Get-Item $resInput).LastWriteTimeUtc -gt $sysoMtime)) {
+            $needsResBuild = $true
+            break
+        }
+    }
+}
+
+if ($needsResBuild) {
     $rc = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin\*\x64\rc.exe" -ErrorAction SilentlyContinue | Select-Object -Last 1 -ExpandProperty FullName
     $incUm = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\Include\*\um" -ErrorAction SilentlyContinue | Select-Object -Last 1 -ExpandProperty FullName
     $incShared = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\Include\*\shared" -ErrorAction SilentlyContinue | Select-Object -Last 1 -ExpandProperty FullName
     $cvtres = Get-ChildItem "C:\Program Files*\Microsoft Visual Studio" -Recurse -Filter "cvtres.exe" -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty FullName
     if ($rc -and $incUm -and $incShared -and $cvtres) {
         Write-Host "[VeilMem] Compiling embedded PE resources (icon, version info, UAC manifest)..." -ForegroundColor Cyan
-        Push-Location ".\cmd\veilmem"
+        Push-Location $cmdDir
         try {
             & $rc /nologo /i "$incUm" /i "$incShared" /fo veilmem.res veilmem.rc
             if ($LASTEXITCODE -ne 0) { throw "rc.exe failed with exit code $LASTEXITCODE" }
             & $cvtres /nologo /machine:amd64 /out:veilmem_windows_amd64.syso veilmem.res
             if ($LASTEXITCODE -ne 0) { throw "cvtres.exe failed with exit code $LASTEXITCODE" }
             Remove-Item veilmem.res -Force -ErrorAction SilentlyContinue
-            ConvertTo-GoRsrcSyso (Resolve-Path ".\veilmem_windows_amd64.syso").Path
+            ConvertTo-GoRsrcSyso $sysoPath
         } finally {
             Pop-Location
         }
     } elseif (-not (Test-Path $sysoPath)) {
         Write-Host "[VeilMem] Warning: rc.exe/cvtres.exe not found; building without embedded .syso resources." -ForegroundColor Yellow
+    } else {
+        Write-Host "[VeilMem] Warning: rc.exe/cvtres.exe not found; reusing existing .syso resources." -ForegroundColor Yellow
     }
 }
 
@@ -128,17 +162,26 @@ if (-not $Console) {
     $ldflags += " -H=windowsgui"
 }
 
-$distDir = ".\dist"
+$distDir = Join-Path $repoRoot "dist"
 if (-not (Test-Path $distDir)) {
     New-Item -ItemType Directory -Force -Path $distDir | Out-Null
 }
 $outExe = Join-Path $distDir "veilmem.exe"
 
 Write-Host "[VeilMem] Building Windows x64 Native D3D11/Mica binary (CGO_ENABLED=0)..." -ForegroundColor Cyan
-go build -buildvcs=false -trimpath -ldflags="$ldflags" -o $outExe ./cmd/veilmem
-if ($LASTEXITCODE -ne 0) {
-    throw "go build failed with exit code $LASTEXITCODE"
+Push-Location $repoRoot
+try {
+    go build -buildvcs=false -trimpath -ldflags="$ldflags" -o $outExe ./cmd/veilmem
+    if ($LASTEXITCODE -ne 0) {
+        throw "go build failed with exit code $LASTEXITCODE"
+    }
+} finally {
+    Pop-Location
 }
 
 $sizeMB = [math]::Round((Get-Item $outExe).Length / 1MB, 2)
-Write-Host "[VeilMem] Done -> dist\veilmem.exe ($sizeMB MB, embedded icon + manifest + version info)" -ForegroundColor Green
+if (Test-Path $sysoPath) {
+    Write-Host "[VeilMem] Done -> dist\veilmem.exe ($sizeMB MB, embedded icon + manifest + version info)" -ForegroundColor Green
+} else {
+    Write-Host "[VeilMem] Done -> dist\veilmem.exe ($sizeMB MB, no embedded .syso resources)" -ForegroundColor Yellow
+}

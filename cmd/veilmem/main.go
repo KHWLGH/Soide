@@ -4,78 +4,64 @@ package main
 
 import (
 	"bufio"
-	"flag"
 	"fmt"
 	"io"
 	"log"
 	"os"
 	"os/signal"
 	"runtime/debug"
-	"strings"
 	"syscall"
+	"time"
 	"veilmem/internal/config"
 	"veilmem/internal/engine"
 	"veilmem/internal/ui"
 	"veilmem/internal/winapi"
+
+	"github.com/egoist/mygo"
 )
 
-func wantsParentConsole(args []string) bool {
-	for _, a := range args {
-		switch strings.ToLower(strings.TrimSpace(a)) {
-		case "-once", "--once", "-headless", "--headless", "-h", "-help", "--help":
-			return true
-		}
-	}
-	return false
+func main() {
+	os.Exit(run())
 }
 
-func main() {
+func run() (exitCode int) {
 	// Keep Go runtime heap tight so tray-only mode stays compact.
 	debug.SetMemoryLimit(24 << 20)
 
-	// Attach and rebind parent console BEFORE flag.Parse so -h / -once / -headless print cleanly even under -H=windowsgui.
-	if wantsParentConsole(os.Args[1:]) {
-		winapi.AttachParentConsole()
+	opts, flagOut, flagCode, flagErr := config.ParseCLIFlags(os.Args[1:])
+	if flagErr != nil {
+		return config.WriteFlagResult(flagOut, flagCode, winapi.AttachParentConsole, func() io.Writer { return os.Stderr })
 	}
 
-	onceFlag := flag.Bool("once", false, "Run a single memory reap benchmark and exit")
-	deepFlag := flag.Bool("deep", false, "With -once, run full 7-area Deep Clean (includes Modified + Full Standby)")
-	keepDyeFlag := flag.Bool("keep-dye", false, "With -once, leave background Priority=1/BelowNormal/EcoQoS active on exit")
-	headlessFlag := flag.Bool("headless", false, "Run headless console daemon without starting MyGo UI/tray")
-	minimizedFlag := flag.Bool("minimized", false, "Start silently in system tray without opening the Mica window")
-	waitPID := flag.Uint("wait-pid", 0, "Wait for a previous VeilMem PID to exit before acquiring the single-instance lock")
-	excludeCSV := flag.String("exclude", "", "Additional comma-separated process names to exempt")
-	flag.Parse()
+	config.InitConsoleForMode(opts, winapi.AttachParentConsole, winapi.EnsureConsole)
 
-	if *waitPID > 0 {
-		winapi.WaitForPIDExit(uint32(*waitPID), 8000)
+	if opts.WaitPID > 0 {
+		winapi.WaitForPIDExit(uint32(opts.WaitPID), 8000)
 	}
 
+	daemonMutex, proceed, lockErr := config.AcquireInstanceLocks(opts, config.InstanceLockOps{
+		SetAppName:      mygo.App.SetName,
+		RequestGUILock:  mygo.App.RequestSingleInstanceLock,
+		TryAcquireMutex: winapi.TryAcquireInstanceMutex,
+	})
+	if lockErr != nil {
+		config.LogEarlyError("[Error] Another VeilMem instance (GUI or headless) is already running: %v", lockErr)
+		return 1
+	}
+	if !proceed {
+		return 0
+	}
+	if daemonMutex != 0 {
+		defer winapi.ReleaseHandle(daemonMutex)
+	}
+
+	var logWriter io.Writer
 	logFile, _ := config.NewRotatingLogWriter(config.LogPath())
 	if logFile != nil {
-		defer logFile.Close()
+		defer func() { _ = logFile.Close() }()
+		logWriter = logFile
 	}
-
-	var logOut io.Writer
-	if *onceFlag || *headlessFlag {
-		if logFile != nil {
-			logOut = io.MultiWriter(os.Stdout, logFile)
-		} else {
-			logOut = os.Stdout
-		}
-	} else {
-		if _, err := os.Stdout.Stat(); err == nil {
-			if logFile != nil {
-				logOut = io.MultiWriter(os.Stdout, logFile)
-			} else {
-				logOut = os.Stdout
-			}
-		} else if logFile != nil {
-			logOut = logFile
-		} else {
-			logOut = io.Discard
-		}
-	}
+	logOut := config.NewResilientLogWriter(logWriter, os.Stdout)
 	logger := log.New(logOut, "", log.LstdFlags|log.Lmicroseconds)
 
 	privErr := winapi.EnableRequiredPrivileges()
@@ -83,36 +69,36 @@ func main() {
 	privWarning := ""
 	if privErr != nil {
 		privWarning = privErr.Error()
-		if *onceFlag || *headlessFlag {
+		if opts.Once || opts.Headless {
 			logger.Printf("[Warn] Running without full elevation (%v); Standby P0 purge requires Administrator.", privErr)
 		}
 	}
 
 	cfgPath := config.PortablePath()
 	cfg := config.Load(cfgPath)
-	if *excludeCSV != "" {
-		for _, pat := range config.ParseRuleLines(*excludeCSV) {
-			cfg.AddWhitelistRule(pat, "命令行参数")
-		}
-	}
 
 	snapshotter := engine.NewSnapshotter()
+	if opts.ExcludeCSV != "" {
+		snapshotter.SetRuntimeExclusions(config.ParseRuleLines(opts.ExcludeCSV))
+	}
 	ledger := engine.NewLedger()
 	reaper := engine.NewReaper(snapshotter, ledger)
 	extGuard := engine.NewExtGuard(cfg.ProcessMemoryCapsMB)
 	defer reaper.Close()
 
+	var gov *engine.Governor
 	defer func() {
 		if r := recover(); r != nil {
-			jobs := extGuard.ReleaseAll()
-			procs, overlay := ledger.RestoreAll()
-			logger.Printf("[PanicGuard] Recovered (%v) -> rolled back %d processes, lifted %d job caps, overlay=%v\n%s",
-				r, procs, jobs, overlay, string(debug.Stack()))
-			os.Exit(1)
+			var stopGov func()
+			if gov != nil {
+				stopGov = gov.Stop
+			}
+			config.RunPanicGuard(r, stopGov, extGuard.ReleaseAll, ledger.RestoreAll, logger)
+			exitCode = 1
 		}
 	}()
 
-	if *onceFlag {
+	if opts.Once {
 		snapshotter.SetRuleLists(cfg.WhitelistRules, cfg.BlacklistRules, cfg.DisabledCoreWhitelist, cfg.BlacklistThrottleForeground)
 		ledger.SetEcoPriorityClass(cfg.EcoPriorityClass)
 		reaper.SetDCConservativeAvailPct(cfg.DCConservativeAvailPct)
@@ -121,32 +107,36 @@ func main() {
 		reaper.SetCleanAreas(cfg.CleanAreas)
 		ps := winapi.QuerySystemPower()
 		trig := engine.TriggerManual
-		if *deepFlag {
+		if opts.Deep {
 			trig = engine.TriggerDeepClean
 		}
 		rep, err := reaper.Reap(trig, ps.OnBattery || ps.BatterySaverOn)
 		if err != nil {
-			logger.Fatalf("[Error] Reap failed: %v", err)
+			logger.Printf("[Error] Reap failed: %v", err)
+			return 1
 		}
 		printReapReport(rep)
-		if !*keepDyeFlag {
+		if !opts.KeepDye {
 			procs, _ := ledger.RestoreAll()
 			logger.Printf("[Once] Restored %d dyed background processes", procs)
 		}
-		return
+		reaper.WaitAsyncPostClean(15 * time.Second)
+		return 0
 	}
 
-	gov := engine.NewGovernor(snapshotter, ledger, reaper, extGuard, cfg, logger)
+	gov = engine.NewGovernor(snapshotter, ledger, reaper, extGuard, cfg, logger)
 
-	if *headlessFlag {
+	if opts.Headless {
 		if err := gov.Start(); err != nil {
-			logger.Fatalf("[Fatal] Governor start failed: %v", err)
+			logger.Printf("[Fatal] Governor start failed: %v", err)
+			return 1
 		}
 		winapi.OptimizeSelfResources()
 		logger.Printf("[Ready] VeilMem Headless Daemon active. Press [Enter] to reap, [Ctrl+C] to rollback & quit.")
 
 		sigCh := make(chan os.Signal, 2)
 		signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
+		defer signal.Stop(sigCh)
 		inputCh := make(chan struct{}, 1)
 		go func() {
 			sc := bufio.NewScanner(os.Stdin)
@@ -162,7 +152,7 @@ func main() {
 			select {
 			case <-sigCh:
 				gov.Stop()
-				return
+				return 0
 			case <-inputCh:
 				if rep, err := gov.TriggerManualReap(); err == nil && rep != nil {
 					printReapReport(rep)
@@ -172,10 +162,12 @@ func main() {
 	}
 
 	shell := ui.NewShell(gov, snapshotter, ledger, reaper, extGuard, cfg, cfgPath, isElevated, privWarning, logger)
-	if err := shell.Run(*minimizedFlag); err != nil {
+	if err := shell.Run(opts.Minimized); err != nil {
 		gov.Stop()
-		logger.Fatalf("[Fatal] UI runtime exited with error: %v", err)
+		logger.Printf("[Fatal] UI runtime exited with error: %v", err)
+		return 1
 	}
+	return 0
 }
 
 func printReapReport(r *engine.ReapReport) {

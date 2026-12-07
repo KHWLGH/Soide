@@ -3,10 +3,17 @@
 package config
 
 import (
+	"bytes"
 	"encoding/json"
+	"errors"
+	"log"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
+	"sync"
+	"syscall"
+	"time"
 )
 
 // CleanAreas configures which Windows kernel memory subsystems are cleaned during standard/auto reaps
@@ -245,9 +252,33 @@ func LogPath() string {
 	return filepath.Join(DataDir(), "veilmem.log")
 }
 
+const maxGraceSeconds = 86400.0
+
+const (
+	winErrSharingViolation = syscall.Errno(32)
+	winErrLockViolation    = syscall.Errno(33)
+	maxSaveRenameAttempts  = 6
+)
+
+var (
+	dataDirOnce      sync.Once
+	dataDirCached    string
+	resolveDataDir   = computeDataDir
+	renameConfigFile = os.Rename
+	saveRetrySleep   = time.Sleep
+)
+
 // DataDir prefers the portable executable directory when writable, and automatically falls back
 // to %APPDATA%\VeilMem when installed in a read-only folder (e.g. Program Files without elevation).
+// Resolution is cached after the first call so repeated callers never probe the filesystem.
 func DataDir() string {
+	dataDirOnce.Do(func() {
+		dataDirCached = resolveDataDir()
+	})
+	return dataDirCached
+}
+
+func computeDataDir() string {
 	exe, err := os.Executable()
 	if err == nil {
 		exeDir := filepath.Dir(exe)
@@ -278,20 +309,69 @@ func isDirWritable(dir string) bool {
 	return true
 }
 
+func backupCorruptConfig(path string, data []byte, parseErr error) {
+	backupPath := path + ".corrupt"
+	if err := os.Rename(path, backupPath); err != nil {
+		if writeErr := os.WriteFile(backupPath, data, 0644); writeErr != nil {
+			log.Printf("[Config] Failed to parse %s (%v) and failed to write backup %s: %v", path, parseErr, backupPath, writeErr)
+			return
+		}
+	}
+	log.Printf("[Config] Failed to parse %s (%v); backed up corrupt file to %s and reverted to defaults", path, parseErr, backupPath)
+}
+
 func Load(path string) Config {
-	cfg := Default()
 	data, err := os.ReadFile(path)
 	if err != nil {
+		cfg := Default()
+		cfg.Normalize()
 		return cfg
 	}
-	_ = json.Unmarshal(data, &cfg)
-	cfg.Normalize()
-	return cfg
+	data = bytes.TrimPrefix(data, []byte{0xEF, 0xBB, 0xBF})
+
+	var raw map[string]json.RawMessage
+	if err := json.Unmarshal(data, &raw); err != nil || raw == nil {
+		if err == nil {
+			err = errors.New("config root must be a JSON object")
+		}
+		backupCorruptConfig(path, data, err)
+		cfg := Default()
+		cfg.Normalize()
+		return cfg
+	}
+
+	candidate := Default()
+	if err := json.Unmarshal(data, &candidate); err != nil {
+		backupCorruptConfig(path, data, err)
+		cfg := Default()
+		cfg.Normalize()
+		return cfg
+	}
+
+	// Migrate legacy EnableMemoryCombine when CleanAreas was absent (or null) in config.json.
+	cleanAreasRaw, hasCleanAreas := raw["clean_areas"]
+	_, hasLegacyCombine := raw["enable_memory_combine"]
+	if (!hasCleanAreas || bytes.Equal(bytes.TrimSpace(cleanAreasRaw), []byte("null"))) && hasLegacyCombine {
+		candidate.CleanAreas.CombinePages = candidate.EnableMemoryCombine
+	}
+
+	candidate.Normalize()
+	return candidate
+}
+
+func isTransientSaveRenameErr(err error) bool {
+	return errors.Is(err, winErrSharingViolation) ||
+		errors.Is(err, winErrLockViolation) ||
+		errors.Is(err, syscall.ERROR_ACCESS_DENIED)
 }
 
 func (c *Config) Save(path string) error {
 	c.Normalize()
-	if dir := filepath.Dir(path); dir != "" && dir != "." {
+	dir := filepath.Dir(path)
+	if dir == "" {
+		dir = "."
+	}
+	if dir != "." {
 		if err := os.MkdirAll(dir, 0755); err != nil {
 			return err
 		}
@@ -300,15 +380,48 @@ func (c *Config) Save(path string) error {
 	if err != nil {
 		return err
 	}
-	tmpPath := path + ".tmp"
-	if err := os.WriteFile(tmpPath, data, 0644); err != nil {
-		return os.WriteFile(path, data, 0644)
+	tmpFile, err := os.CreateTemp(dir, ".veilmem-config-*.tmp")
+	if err != nil {
+		return err
 	}
-	if err := os.Rename(tmpPath, path); err != nil {
-		_ = os.Remove(tmpPath)
-		return os.WriteFile(path, data, 0644)
+	tmpPath := tmpFile.Name()
+	committed := false
+	defer func() {
+		if !committed {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+
+	if _, err := tmpFile.Write(data); err != nil {
+		_ = tmpFile.Close()
+		return err
 	}
-	return nil
+	if err := tmpFile.Sync(); err != nil {
+		_ = tmpFile.Close()
+		return err
+	}
+	if err := tmpFile.Close(); err != nil {
+		return err
+	}
+
+	var lastErr error
+	backoff := 10 * time.Millisecond
+	for attempt := 0; attempt < maxSaveRenameAttempts; attempt++ {
+		if attempt > 0 {
+			saveRetrySleep(backoff)
+			backoff *= 2
+		}
+		if err := renameConfigFile(tmpPath, path); err != nil {
+			lastErr = err
+			if isTransientSaveRenameErr(err) && attempt+1 < maxSaveRenameAttempts {
+				continue
+			}
+			return err
+		}
+		committed = true
+		return nil
+	}
+	return lastErr
 }
 
 func normalizeRules(rules []ProcessRule) []ProcessRule {
@@ -336,10 +449,12 @@ func (c *Config) Normalize() {
 	if !IsValidEcoPriority(c.EcoPriorityClass) {
 		c.EcoPriorityClass = EcoPriorityBelowNormal
 	}
-	if c.EcoCPUCeilingPct < 0 {
-		c.EcoCPUCeilingPct = 0
-	} else if c.EcoCPUCeilingPct > 50 {
-		c.EcoCPUCeilingPct = 50
+	if !(c.EcoCPUCeilingPct >= 0 && c.EcoCPUCeilingPct <= 50) {
+		if c.EcoCPUCeilingPct > 50 {
+			c.EcoCPUCeilingPct = 50
+		} else {
+			c.EcoCPUCeilingPct = 0
+		}
 	}
 	if c.HouseKeepingIntervalSec < 0 {
 		c.HouseKeepingIntervalSec = 0
@@ -348,28 +463,40 @@ func (c *Config) Normalize() {
 	} else if c.HouseKeepingIntervalSec > 300 {
 		c.HouseKeepingIntervalSec = 300
 	}
-	if c.ACGraceSeconds < 5 {
-		c.ACGraceSeconds = 60
+	if !(c.ACGraceSeconds >= 5 && c.ACGraceSeconds <= maxGraceSeconds) {
+		if c.ACGraceSeconds > maxGraceSeconds {
+			c.ACGraceSeconds = maxGraceSeconds
+		} else {
+			c.ACGraceSeconds = 60
+		}
 	}
-	if c.DCGraceSeconds < 2 {
-		c.DCGraceSeconds = 8
+	if !(c.DCGraceSeconds >= 2 && c.DCGraceSeconds <= maxGraceSeconds) {
+		if c.DCGraceSeconds > maxGraceSeconds {
+			c.DCGraceSeconds = maxGraceSeconds
+		} else {
+			c.DCGraceSeconds = 8
+		}
 	}
 	if c.DCGraceSeconds > c.ACGraceSeconds {
 		c.DCGraceSeconds = c.ACGraceSeconds
 	}
-	if c.DCLowBatGraceSeconds < 1 {
-		c.DCLowBatGraceSeconds = 3
+	if !(c.DCLowBatGraceSeconds >= 1 && c.DCLowBatGraceSeconds <= maxGraceSeconds) {
+		if c.DCLowBatGraceSeconds > maxGraceSeconds {
+			c.DCLowBatGraceSeconds = maxGraceSeconds
+		} else {
+			c.DCLowBatGraceSeconds = 3
+		}
 	}
 	if c.DCLowBatGraceSeconds > c.DCGraceSeconds {
 		c.DCLowBatGraceSeconds = c.DCGraceSeconds
 	}
-	if c.DCConservativeAvailPct < 5 || c.DCConservativeAvailPct > 60 {
+	if !(c.DCConservativeAvailPct >= 5 && c.DCConservativeAvailPct <= 60) {
 		c.DCConservativeAvailPct = 18
 	}
 	if c.DCMaxCPUStatePct < 50 || c.DCMaxCPUStatePct > 100 {
 		c.DCMaxCPUStatePct = 100
 	}
-	if c.WSLThresholdMB < 512 || c.WSLThresholdMB > 32768 {
+	if !(c.WSLThresholdMB >= 512 && c.WSLThresholdMB <= 32768) {
 		c.WSLThresholdMB = 1536
 	}
 	if c.AutoCleanAbovePct != 0 && (c.AutoCleanAbovePct < 60 || c.AutoCleanAbovePct > 95) {
@@ -404,10 +531,10 @@ func (c *Config) Normalize() {
 			c.TrayWarnPct = 90
 		}
 	}
-	if c.ISLCStandbyMB < 512 || c.ISLCStandbyMB > 65536 {
+	if !(c.ISLCStandbyMB >= 512 && c.ISLCStandbyMB <= 65536) {
 		c.ISLCStandbyMB = 4096
 	}
-	if c.ISLCFreeBelowMB < 256 || c.ISLCFreeBelowMB > 32768 {
+	if !(c.ISLCFreeBelowMB >= 256 && c.ISLCFreeBelowMB <= 32768) {
 		c.ISLCFreeBelowMB = 1024
 	}
 	// Keep legacy EnableMemoryCombine synchronized with CleanAreas.CombinePages
@@ -454,8 +581,14 @@ func (c *Config) Normalize() {
 	}
 	c.DisabledCoreWhitelist = disabledCore
 
+	capKeys := make([]string, 0, len(c.ProcessMemoryCapsMB))
+	for k := range c.ProcessMemoryCapsMB {
+		capKeys = append(capKeys, k)
+	}
+	sort.Strings(capKeys)
 	normCaps := make(map[string]int, len(c.ProcessMemoryCapsMB))
-	for k, mb := range c.ProcessMemoryCapsMB {
+	for _, k := range capKeys {
+		mb := c.ProcessMemoryCapsMB[k]
 		name := strings.ToLower(strings.TrimSpace(k))
 		if name != "" && mb >= 64 {
 			if mb > 65536 {
@@ -476,6 +609,7 @@ func (c *Config) AddWhitelistRule(pattern, note string) bool {
 	if pat == "" {
 		return false
 	}
+	c.Normalize()
 	c.removeBlacklistRaw(pat)
 	for i := range c.WhitelistRules {
 		if strings.EqualFold(c.WhitelistRules[i].Pattern, pat) {
@@ -502,6 +636,7 @@ func (c *Config) RemoveWhitelistRule(pattern string) bool {
 	if pat == "" {
 		return false
 	}
+	c.Normalize()
 	found := c.removeWhitelistRaw(pat)
 	c.CustomExclusions = nil // prevent legacy migration from resurrecting the last deleted rule
 	c.Normalize()
@@ -514,6 +649,7 @@ func (c *Config) AddBlacklistRule(pattern, note string) bool {
 	if pat == "" {
 		return false
 	}
+	c.Normalize()
 	c.removeWhitelistRaw(pat)
 	c.CustomExclusions = nil
 	for i := range c.BlacklistRules {
@@ -541,6 +677,7 @@ func (c *Config) RemoveBlacklistRule(pattern string) bool {
 	if pat == "" {
 		return false
 	}
+	c.Normalize()
 	found := c.removeBlacklistRaw(pat)
 	c.Normalize()
 	return found
