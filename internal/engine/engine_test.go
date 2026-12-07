@@ -4,10 +4,19 @@ package engine
 
 import (
 	"encoding/binary"
+	"errors"
+	"os"
+	"os/exec"
+	"runtime"
+	"sync"
+	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 	"unicode/utf16"
+	"unsafe"
 	"veilmem/internal/config"
+	"veilmem/internal/winapi"
 )
 
 func TestComputeEarliestDuePreventsStarvation(t *testing.T) {
@@ -18,9 +27,9 @@ func TestComputeEarliestDuePreventsStarvation(t *testing.T) {
 		t.Fatal("expected false for empty queue")
 	}
 
-	queue := map[uint32]time.Time{
-		100: now.Add(-50 * time.Second), // 10s left
-		200: now.Add(-5 * time.Second),  // 55s left (freshly unfocused)
+	queue := map[ProcKey]time.Time{
+		{PID: 100, CreateTime: 10}: now.Add(-50 * time.Second), // 10s left
+		{PID: 200, CreateTime: 20}: now.Add(-5 * time.Second),  // 55s left (freshly unfocused)
 	}
 	rem, ok := computeEarliestDue(queue, now, grace)
 	if !ok {
@@ -31,7 +40,7 @@ func TestComputeEarliestDuePreventsStarvation(t *testing.T) {
 	}
 
 	// Already overdue item clamps to 50ms floor
-	queue[300] = now.Add(-120 * time.Second)
+	queue[ProcKey{PID: 300, CreateTime: 30}] = now.Add(-120 * time.Second)
 	rem, ok = computeEarliestDue(queue, now, grace)
 	if !ok || rem != 50*time.Millisecond {
 		t.Fatalf("overdue due = (%v, %v), want (50ms, true)", rem, ok)
@@ -223,7 +232,7 @@ func TestACBackgroundEcoDisabledSkipsAndRestores(t *testing.T) {
 	gov.mu.Lock()
 	gov.powerState.OnBattery = false
 	gov.powerState.BatterySaverOn = false
-	gov.unfocusedSince[999999] = time.Now().Add(-5 * time.Minute)
+	gov.unfocusedSince[ProcKey{PID: 999999, CreateTime: 1}] = time.Now().Add(-5 * time.Minute)
 	gov.mu.Unlock()
 
 	led.mu.Lock()
@@ -422,5 +431,1108 @@ func TestComputePerPIDBudgetsAndGovernorPolicySync(t *testing.T) {
 	}
 	if ext.AggregateMultiProc() {
 		t.Fatal("expected ExtGuard.AggregateMultiProc() == false after ApplyPolicy")
+	}
+}
+
+type synthProcSpec struct {
+	pid        uint32
+	ppid       uint32
+	sessionID  uint32
+	createTime int64
+	cpu100ns   int64
+	name       string
+	privWS     int64
+	ws         uintptr
+	privPages  uintptr
+	pagefile   uintptr
+}
+
+func buildSynthSysProcBuf(specs []synthProcSpec) ([]byte, [][]uint16) {
+	const hdrSize = int(unsafe.Sizeof(winapi.SystemProcessInformation{}))
+	buf := make([]byte, len(specs)*hdrSize)
+	names := make([][]uint16, len(specs))
+	for i, sp := range specs {
+		off := i * hdrSize
+		spi := (*winapi.SystemProcessInformation)(unsafe.Pointer(&buf[off]))
+		if i+1 < len(specs) {
+			spi.NextEntryOffset = uint32(hdrSize)
+		}
+		spi.UniqueProcessId = uintptr(sp.pid)
+		spi.InheritedFromUniqueProcessId = uintptr(sp.ppid)
+		spi.SessionId = sp.sessionID
+		spi.CreateTime = sp.createTime
+		spi.UserTime = sp.cpu100ns
+		spi.WorkingSetPrivateSize = sp.privWS
+		spi.WorkingSetSize = sp.ws
+		spi.PrivatePageCount = sp.privPages
+		spi.PagefileUsage = sp.pagefile
+		if sp.name != "" {
+			u := utf16.Encode([]rune(sp.name))
+			names[i] = u
+			spi.ImageName = winapi.UnicodeString{
+				Length:        uint16(len(u) * 2),
+				MaximumLength: uint16(len(u) * 2),
+				Buffer:        &u[0],
+			}
+		}
+	}
+	return buf, names
+}
+
+func TestSnapshotCommitBytesNo4096InflationAndRuntimeExclusions(t *testing.T) {
+	s := NewSnapshotter()
+	s.SetRuntimeExclusions([]string{"cli_ex*.exe", "keepme.exe"})
+	s.SetRuleLists(
+		[]config.ProcessRule{{Pattern: "user_wl.exe", Enabled: true}},
+		[]config.ProcessRule{{Pattern: "keepme.exe", Enabled: true}, {Pattern: "bad.exe", Enabled: true}},
+		nil,
+		false,
+	)
+
+	specs := []synthProcSpec{
+		{pid: 1001, sessionID: 1, createTime: 1000, name: "cli_ex_worker.exe", privPages: 64 << 20, pagefile: 32 << 20, privWS: 40 << 20},
+		{pid: 1002, sessionID: 1, createTime: 1000, name: "keepme.exe", privPages: 16 << 20, pagefile: 48 << 20, privWS: 20 << 20},
+		{pid: 1003, sessionID: 1, createTime: 1000, name: "user_wl.exe", privPages: 10 << 20, pagefile: 10 << 20, privWS: 10 << 20},
+		{pid: 1004, sessionID: 1, createTime: 1000, name: "bad.exe", privPages: 12 << 20, pagefile: 8 << 20, privWS: 10 << 20},
+	}
+	s.queryForegroundPID = func() uint32 { return 0 }
+	s.querySystemProcessBuf = func(buf []byte) ([]byte, error) {
+		raw, names := buildSynthSysProcBuf(specs)
+		s.buf = raw
+		runtime.KeepAlive(names)
+		return raw, nil
+	}
+
+	snap, err := s.Capture(false)
+	if err != nil {
+		t.Fatalf("Capture failed: %v", err)
+	}
+
+	if got := snap.Procs[1001].CommitBytes; got != 64<<20 {
+		t.Fatalf("PID 1001 CommitBytes = %d, want %d (must not multiply PrivatePageCount by 4096)", got, int64(64<<20))
+	}
+	if got := snap.Procs[1002].CommitBytes; got != 48<<20 {
+		t.Fatalf("PID 1002 CommitBytes = %d, want max(PrivatePageCount, PagefileUsage) = %d", got, int64(48<<20))
+	}
+	if snap.Procs[1001].ExemptReason != ExemptCustomWhitelist {
+		t.Fatalf("runtime wildcard exclusion failed: ExemptReason=%v", snap.Procs[1001].ExemptReason)
+	}
+	if snap.Procs[1002].ExemptReason != ExemptCustomWhitelist || snap.Procs[1002].IsBlacklisted {
+		t.Fatalf("runtime exclusion must survive SetRuleLists and take whitelist precedence over blacklist: %+v", snap.Procs[1002])
+	}
+	if snap.Procs[1003].ExemptReason != ExemptCustomWhitelist {
+		t.Fatalf("user whitelist rule failed: %+v", snap.Procs[1003])
+	}
+	if !snap.Procs[1004].IsBlacklisted {
+		t.Fatalf("expected bad.exe blacklisted: %+v", snap.Procs[1004])
+	}
+
+	// Clearing runtime exclusions keeps SetRuleLists whitelist intact and allows keepme.exe blacklist.
+	s.SetRuntimeExclusions(nil)
+	snap2, err := s.Capture(false)
+	if err != nil {
+		t.Fatalf("Capture #2 failed: %v", err)
+	}
+	if snap2.Procs[1001].ExemptReason != ExemptNone {
+		t.Fatalf("expected cli_ex_worker.exe unexempted after SetRuntimeExclusions(nil), got %v", snap2.Procs[1001].ExemptReason)
+	}
+	if !snap2.Procs[1002].IsBlacklisted || snap2.Procs[1002].ExemptReason != ExemptNone {
+		t.Fatalf("expected keepme.exe blacklisted after clearing runtime exclusions, got %+v", snap2.Procs[1002])
+	}
+	if snap2.Procs[1003].ExemptReason != ExemptCustomWhitelist {
+		t.Fatalf("user_wl.exe should remain protected after clearing runtime exclusions: %+v", snap2.Procs[1003])
+	}
+
+	// Live self-process CommitBytes sanity check (must not be inflated 4096x into multi-TB).
+	liveSnap, err := NewSnapshotter().Capture(false)
+	if err != nil {
+		t.Fatalf("live Capture(false) failed: %v", err)
+	}
+	self, ok := liveSnap.Procs[uint32(os.Getpid())]
+	if !ok {
+		t.Fatal("self PID missing from live snapshot")
+	}
+	if self.CommitBytes <= 0 || self.CommitBytes >= 8<<30 {
+		t.Fatalf("live self CommitBytes looks inflated/invalid: %d", self.CommitBytes)
+	}
+}
+
+func TestSnapshotCaptureDoesNotHoldLockAcrossAudioOrForeground(t *testing.T) {
+	s := NewSnapshotter()
+	audioEntered := make(chan struct{})
+	audioRelease := make(chan struct{})
+
+	s.queryAudioPIDs = func(_, _ time.Duration) map[uint32]struct{} {
+		close(audioEntered)
+		<-audioRelease
+		return map[uint32]struct{}{}
+	}
+	s.queryForegroundPID = func() uint32 { return 0 }
+	s.querySystemProcessBuf = func(buf []byte) ([]byte, error) {
+		raw, names := buildSynthSysProcBuf([]synthProcSpec{
+			{pid: 2001, sessionID: 1, createTime: 500, name: "app.exe", privWS: 16 << 20},
+		})
+		runtime.KeepAlive(names)
+		return raw, nil
+	}
+
+	capDone := make(chan error, 1)
+	go func() {
+		_, err := s.Capture(true)
+		capDone <- err
+	}()
+
+	<-audioEntered
+
+	// While Capture(true) is blocked inside CoreAudio, Capture(false) and SetRuleLists must NOT block.
+	fastDone := make(chan struct{})
+	go func() {
+		defer close(fastDone)
+		s.SetRuleLists([]config.ProcessRule{{Pattern: "app.exe", Enabled: true}}, nil, nil, false)
+		s.SetRuntimeExclusions([]string{"cli.exe"})
+		if _, err := s.Capture(false); err != nil {
+			t.Errorf("Capture(false) failed while audio blocked: %v", err)
+		}
+	}()
+
+	select {
+	case <-fastDone:
+	case <-time.After(1 * time.Second):
+		close(audioRelease)
+		t.Fatal("Capture(false)/SetRuleLists blocked on s.mu while Capture(true) was waiting on CoreAudio")
+	}
+
+	close(audioRelease)
+	if err := <-capDone; err != nil {
+		t.Fatalf("Capture(true) failed: %v", err)
+	}
+}
+
+func TestComputePerPIDBudgetsIterativeClamping(t *testing.T) {
+	// Bug #9.10 example: ruleCapMB = 256, 1 proc at 1000 MB + 9 procs at 25 MB.
+	// 10*24 = 240 <= 256, so the nine 25 MB procs must be iteratively locked at 24 MB
+	// and deducted from remBudget so the 1000 MB proc receives 40 MB (total = 256 MB).
+	procs := []ProcEntry{{Key: ProcKey{PID: 1, CreateTime: 1}, PrivateWSBytes: 1000 << 20}}
+	for i := uint32(2); i <= 10; i++ {
+		procs = append(procs, ProcEntry{Key: ProcKey{PID: i, CreateTime: 1}, PrivateWSBytes: 25 << 20})
+	}
+	budgets := ComputePerPIDBudgets(procs, 256, true)
+	sum := 0
+	for _, p := range procs {
+		b := budgets[p.Key]
+		if b < minMultiProcFloorMB {
+			t.Fatalf("PID %d budget %d < minFloor %d", p.Key.PID, b, minMultiProcFloorMB)
+		}
+		sum += b
+	}
+	if sum > 256 {
+		t.Fatalf("allocated sum = %d MB exceeds ruleCapMB=256 (budgets=%v)", sum, budgets)
+	}
+	if budgets[procs[0].Key] != 40 {
+		t.Fatalf("large PID 1 budget = %d, want 40", budgets[procs[0].Key])
+	}
+
+	// Cascading multi-round clamping: 2000 MB + two 120 MB + five 30 MB under 300 MB cap.
+	cascade := []ProcEntry{
+		{Key: ProcKey{PID: 10, CreateTime: 1}, PrivateWSBytes: 2000 << 20},
+		{Key: ProcKey{PID: 11, CreateTime: 1}, PrivateWSBytes: 120 << 20},
+		{Key: ProcKey{PID: 12, CreateTime: 1}, PrivateWSBytes: 120 << 20},
+		{Key: ProcKey{PID: 13, CreateTime: 1}, PrivateWSBytes: 30 << 20},
+		{Key: ProcKey{PID: 14, CreateTime: 1}, PrivateWSBytes: 30 << 20},
+		{Key: ProcKey{PID: 15, CreateTime: 1}, PrivateWSBytes: 30 << 20},
+		{Key: ProcKey{PID: 16, CreateTime: 1}, PrivateWSBytes: 30 << 20},
+		{Key: ProcKey{PID: 17, CreateTime: 1}, PrivateWSBytes: 30 << 20},
+	}
+	cb := ComputePerPIDBudgets(cascade, 300, true)
+	cSum := 0
+	for _, p := range cascade {
+		if cb[p.Key] < minMultiProcFloorMB {
+			t.Fatalf("cascade PID %d budget %d < minFloor", p.Key.PID, cb[p.Key])
+		}
+		cSum += cb[p.Key]
+	}
+	if cSum > 300 {
+		t.Fatalf("cascade sum = %d MB exceeds 300 MB (budgets=%v)", cSum, cb)
+	}
+	if cb[cascade[0].Key] <= cb[cascade[1].Key] {
+		t.Fatalf("expected 2000 MB proc budget > 120 MB proc budget, got %v", cb)
+	}
+
+	// Tight cap where len*24 > cap >= len*8 (128 MB across 10 procs -> minFloor = 12).
+	tight := []ProcEntry{{Key: ProcKey{PID: 1, CreateTime: 1}, PrivateWSBytes: 500 << 20}}
+	for i := uint32(2); i <= 10; i++ {
+		tight = append(tight, ProcEntry{Key: ProcKey{PID: i, CreateTime: 1}, PrivateWSBytes: 15 << 20})
+	}
+	tb := ComputePerPIDBudgets(tight, 128, true)
+	tSum := 0
+	for _, p := range tight {
+		if tb[p.Key] < 12 {
+			t.Fatalf("tight PID %d budget %d < 12", p.Key.PID, tb[p.Key])
+		}
+		tSum += tb[p.Key]
+	}
+	if tSum > 128 {
+		t.Fatalf("tight sum = %d MB exceeds 128 MB (budgets=%v)", tSum, tb)
+	}
+}
+
+func TestExtGuardHardCommitJobFailureRetryAndReleaseAll(t *testing.T) {
+	eg := NewExtGuard(map[string]int{"app.exe": 512})
+
+	var mu sync.Mutex
+	nextHandle := uintptr(0x1000)
+	openProcHandles := make(map[uintptr]bool)
+	openJobHandles := make(map[uintptr]bool)
+	var restoredQuotas []uint32
+	var failJobAssign atomic.Bool
+	failJobAssign.Store(true)
+
+	eg.capOps = &capWinAPIOps{
+		openQuota: func(pid uint32, ct int64) (uintptr, error) {
+			mu.Lock()
+			defer mu.Unlock()
+			nextHandle++
+			openProcHandles[nextHandle] = true
+			return nextHandle, nil
+		},
+		closeHandle: func(h uintptr) {
+			mu.Lock()
+			defer mu.Unlock()
+			if openProcHandles[h] {
+				delete(openProcHandles, h)
+				return
+			}
+			if openJobHandles[h] {
+				delete(openJobHandles, h)
+				return
+			}
+			t.Errorf("closed unknown/already-closed handle 0x%x", h)
+		},
+		getWSQuota: func(h uintptr) (uintptr, uintptr, uint32, error) {
+			return 200 * 1024, 1400 * 1024, winapi.SoftWorkingSetFlags, nil
+		},
+		hardCapWS: func(h uintptr, maxBytes uintptr) error { return nil },
+		restoreWSQuota: func(h uintptr, origMin, origMax uintptr, origFlags uint32) error {
+			mu.Lock()
+			restoredQuotas = append(restoredQuotas, origFlags)
+			mu.Unlock()
+			return nil
+		},
+		emptyWS: func(h uintptr) error { return nil },
+		createJob: func() (uintptr, error) {
+			mu.Lock()
+			defer mu.Unlock()
+			nextHandle++
+			openJobHandles[nextHandle] = true
+			return nextHandle, nil
+		},
+		setJobMemLimit: func(hJob uintptr, maxBytes uintptr) error {
+			mu.Lock()
+			defer mu.Unlock()
+			if !openJobHandles[hJob] {
+				return errors.New("use of closed job handle")
+			}
+			return nil
+		},
+		assignPIDToJob: func(hJob uintptr, pid uint32, ct int64) error {
+			mu.Lock()
+			ok := openJobHandles[hJob]
+			mu.Unlock()
+			if !ok {
+				return errors.New("use of closed job handle")
+			}
+			if failJobAssign.Load() {
+				return syscall.ERROR_ACCESS_DENIED
+			}
+			return nil
+		},
+	}
+
+	k1 := ProcKey{PID: 4001, CreateTime: 777}
+	snap := &SystemSnapshot{
+		AliveKeys: map[ProcKey]struct{}{k1: {}},
+		Procs: map[uint32]*ProcEntry{
+			4001: {Key: k1, Name: "app.exe", LowerName: "app.exe", PrivateWSBytes: 100 << 20, CommitBytes: 120 << 20},
+		},
+	}
+
+	eg.SetPolicy(map[string]int{"app.exe": 512}, config.MemoryCapModeHardCommit, true)
+	sum1 := eg.EnforcePersistentCaps(snap)
+	st1 := eg.RuleStatus("app.exe")
+	if sum1.Failed != 1 || st1.FailedCount != 1 || st1.ActiveCount != 0 || st1.LastError == "" {
+		t.Fatalf("expected hard_commit failure accounting, got sum=%+v st=%+v", sum1, st1)
+	}
+
+	// Subsequent pass during cooldown must keep reporting FailedCount=1 (not ActiveCount=1) because jobHandle == 0.
+	sum2 := eg.EnforcePersistentCaps(snap)
+	st2 := eg.RuleStatus("app.exe")
+	if sum2.Failed != 0 || st2.FailedCount != 1 || st2.ActiveCount != 0 {
+		t.Fatalf("expected blocked retry to remain failed without counting ActiveCount++, got sum=%+v st=%+v", sum2, st2)
+	}
+
+	// Clearing cooldown via SetPolicy and allowing job assign must retry and succeed while preserving origWS*.
+	failJobAssign.Store(false)
+	eg.SetPolicy(map[string]int{"app.exe": 512}, config.MemoryCapModeHardCommit, true)
+	sum3 := eg.EnforcePersistentCaps(snap)
+	st3 := eg.RuleStatus("app.exe")
+	if sum3.Failed != 0 || st3.FailedCount != 0 || st3.ActiveCount != 1 || st3.LastError != "" {
+		t.Fatalf("expected hard_commit retry success, got sum=%+v st=%+v", sum3, st3)
+	}
+
+	// Concurrent EnforcePersistentCaps / SetPolicy / LiftCapsByName must remain serialized and safe.
+	var raceWG sync.WaitGroup
+	for i := 0; i < 6; i++ {
+		raceWG.Add(1)
+		go func(idx int) {
+			defer raceWG.Done()
+			for j := 0; j < 20; j++ {
+				switch (idx + j) % 3 {
+				case 0:
+					eg.EnforcePersistentCaps(snap)
+				case 1:
+					eg.SetPolicy(map[string]int{"app.exe": 512}, config.MemoryCapModeHardCommit, true)
+				case 2:
+					eg.LiftCapsByName("app.exe")
+				}
+			}
+		}(i)
+	}
+	raceWG.Wait()
+
+	// Ensure cap is active before testing ReleaseAll.
+	eg.EnforcePersistentCaps(snap)
+	released := eg.ReleaseAll()
+	if released == 0 {
+		t.Fatal("expected ReleaseAll to release active cap")
+	}
+	if eg.ActiveCapCount() != 0 || eg.HasCapRules() {
+		t.Fatalf("expected empty activeCaps & HasCapRules==false after ReleaseAll, count=%d", eg.ActiveCapCount())
+	}
+
+	// Post-ReleaseAll calls must not re-insert activeCaps or ruleStatuses.
+	eg.SetPolicy(map[string]int{"app.exe": 512}, config.MemoryCapModeHardCommit, true)
+	eg.EnforcePersistentCaps(snap)
+	if err := eg.ApplyProcessMemoryCap(k1, "app.exe", 512); err == nil {
+		t.Fatal("expected error from ApplyProcessMemoryCap after ReleaseAll")
+	}
+	if eg.ActiveCapCount() != 0 {
+		t.Fatalf("caps re-inserted after ReleaseAll: %d", eg.ActiveCapCount())
+	}
+	if st := eg.RuleStatus("app.exe"); st.ActiveCount != 0 || st.MatchedCount != 0 {
+		t.Fatalf("ruleStatuses re-inserted after ReleaseAll: %+v", st)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(openProcHandles) != 0 || len(openJobHandles) != 0 {
+		t.Fatalf("handle leak after ReleaseAll: proc=%d job=%d", len(openProcHandles), len(openJobHandles))
+	}
+	if len(restoredQuotas) == 0 || restoredQuotas[0] != winapi.SoftWorkingSetFlags {
+		t.Fatalf("expected original WS flags preserved across retry and restore, got %v", restoredQuotas)
+	}
+}
+
+func TestLedgerConcurrencyAndPartialThrottleMask(t *testing.T) {
+	// 1. Partial PowerThrottling ControlMask restoration (#9.14).
+	type throtCall struct{ ctrl, state uint32 }
+	var mu sync.Mutex
+	curMemPrio := winapi.MemoryPriorityNormal
+	curCPU := winapi.NormalPriorityClass
+	curThrot := winapi.ProcessPowerThrottlingState{
+		Version:     winapi.ProcessPowerThrottlingCurrentVersion,
+		ControlMask: winapi.ProcessPowerThrottlingExecutionSpeed, // 0x1 only; 0x4 OS-managed
+		StateMask:   0,
+	}
+	var throtRestoreLog []throtCall
+	recordingRestore := false
+
+	dyeBarrierEntered := make(chan struct{})
+	dyeBarrierRelease := make(chan struct{})
+	var barrierOnce sync.Once
+
+	led := NewLedger()
+	led.procOps = &procPolicyOps{
+		openVerified: func(pid uint32, ct int64) (uintptr, error) { return 0xBEEF, nil },
+		closeHandle:  func(h uintptr) {},
+		getMemPrio: func(h uintptr) (uint32, error) {
+			barrierOnce.Do(func() {
+				close(dyeBarrierEntered)
+				<-dyeBarrierRelease
+			})
+			mu.Lock()
+			defer mu.Unlock()
+			return curMemPrio, nil
+		},
+		setMemPrio: func(h uintptr, prio uint32) error {
+			mu.Lock()
+			curMemPrio = prio
+			mu.Unlock()
+			return nil
+		},
+		getPrioClass: func(h uintptr) uint32 {
+			mu.Lock()
+			defer mu.Unlock()
+			return curCPU
+		},
+		setPrioClass: func(h uintptr, prio uint32) error {
+			mu.Lock()
+			curCPU = prio
+			mu.Unlock()
+			return nil
+		},
+		getPowerThrot: func(h uintptr) (winapi.ProcessPowerThrottlingState, error) {
+			mu.Lock()
+			defer mu.Unlock()
+			return curThrot, nil
+		},
+		setPowerThrot: func(h uintptr, ctrl, state uint32) error {
+			mu.Lock()
+			if recordingRestore {
+				throtRestoreLog = append(throtRestoreLog, throtCall{ctrl: ctrl, state: state})
+			}
+			if ctrl == 0 && state == 0 {
+				curThrot.ControlMask = 0
+				curThrot.StateMask = 0
+			} else {
+				curThrot.ControlMask |= ctrl
+				curThrot.StateMask = (curThrot.StateMask &^ ctrl) | (state & ctrl)
+			}
+			mu.Unlock()
+			return nil
+		},
+	}
+
+	k := ProcKey{PID: 3001, CreateTime: 42}
+
+	// Concurrent dye + dye + RestoreProcess on same key (#9.4).
+	done1 := make(chan bool, 1)
+	done2 := make(chan bool, 1)
+	restoredCh := make(chan bool, 1)
+	go func() { done1 <- led.ApplyBackgroundDyeWithHandle(k, 0xBEEF) }()
+	<-dyeBarrierEntered
+	go func() { done2 <- led.ApplyBackgroundDyeWithHandle(k, 0xBEEF) }()
+	go func() { restoredCh <- led.RestoreProcess(k) }()
+
+	// Give concurrent callers a moment to queue on keyBusy, then release barrier.
+	time.Sleep(25 * time.Millisecond)
+	close(dyeBarrierRelease)
+
+	if !<-done1 {
+		t.Fatal("first dye failed")
+	}
+	<-done2
+	<-restoredCh
+
+	// Depending on whether done2 ran before or after RestoreProcess, restore explicitly if still dyed.
+	if led.IsDyed(k) {
+		if !led.RestoreProcess(k) {
+			t.Fatal("expected RestoreProcess to succeed")
+		}
+	}
+
+	mu.Lock()
+	if curMemPrio != winapi.MemoryPriorityNormal || curCPU != winapi.NormalPriorityClass {
+		mu.Unlock()
+		t.Fatalf("baseline corrupted by concurrent dye: mem=%d cpu=0x%x", curMemPrio, curCPU)
+	}
+	if curThrot.ControlMask != winapi.ProcessPowerThrottlingExecutionSpeed || curThrot.StateMask != 0 {
+		mu.Unlock()
+		t.Fatalf("partial throttle mask not preserved: %+v", curThrot)
+	}
+	mu.Unlock()
+
+	// Verify exact restore sequence for partial ThrottleCtrlMask (#9.14).
+	if !led.ApplyBackgroundDyeWithHandle(k, 0xBEEF) {
+		t.Fatal("re-dye failed")
+	}
+	mu.Lock()
+	throtRestoreLog = nil
+	recordingRestore = true
+	mu.Unlock()
+	if !led.RestoreProcess(k) {
+		t.Fatal("RestoreProcess failed")
+	}
+	mu.Lock()
+	recordingRestore = false
+	if len(throtRestoreLog) != 3 ||
+		throtRestoreLog[0] != (throtCall{winapi.EcoQoSAndTimerMask, 0}) ||
+		throtRestoreLog[1] != (throtCall{0, 0}) ||
+		throtRestoreLog[2] != (throtCall{winapi.ProcessPowerThrottlingExecutionSpeed, 0}) {
+		mu.Unlock()
+		t.Fatalf("unexpected power throttling restore sequence: %+v", throtRestoreLog)
+	}
+	mu.Unlock()
+
+	// Concurrent in-flight dye vs RestoreAll must never leave process dyed or allow post-RestoreAll dye.
+	k2 := ProcKey{PID: 3002, CreateTime: 43}
+	inFlightEntered := make(chan struct{})
+	inFlightRelease := make(chan struct{})
+	var flightOnce sync.Once
+	led2 := NewLedger()
+	mu.Lock()
+	curMemPrio = winapi.MemoryPriorityNormal
+	curCPU = winapi.NormalPriorityClass
+	curThrot = winapi.ProcessPowerThrottlingState{Version: winapi.ProcessPowerThrottlingCurrentVersion}
+	mu.Unlock()
+	led2.procOps = &procPolicyOps{
+		openVerified: led.procOps.openVerified,
+		closeHandle:  led.procOps.closeHandle,
+		getMemPrio: func(h uintptr) (uint32, error) {
+			flightOnce.Do(func() {
+				close(inFlightEntered)
+				<-inFlightRelease
+			})
+			mu.Lock()
+			defer mu.Unlock()
+			return curMemPrio, nil
+		},
+		setMemPrio:    led.procOps.setMemPrio,
+		getPrioClass:  led.procOps.getPrioClass,
+		setPrioClass:  led.procOps.setPrioClass,
+		getPowerThrot: led.procOps.getPowerThrot,
+		setPowerThrot: led.procOps.setPowerThrot,
+	}
+
+	dyeCh := make(chan bool, 1)
+	go func() { dyeCh <- led2.ApplyBackgroundDyeWithHandle(k2, 0xBEEF) }()
+	<-inFlightEntered
+
+	restoreAllDone := make(chan struct{})
+	go func() {
+		led2.RestoreAll()
+		close(restoreAllDone)
+	}()
+	time.Sleep(25 * time.Millisecond)
+	close(inFlightRelease)
+	<-restoreAllDone
+	if <-dyeCh {
+		t.Fatal("in-flight dye should abort/roll back when RestoreAll runs concurrently")
+	}
+
+	mu.Lock()
+	if curMemPrio != winapi.MemoryPriorityNormal || curCPU != winapi.NormalPriorityClass || curThrot.ControlMask != 0 {
+		t.Fatalf("in-flight process left throttled after RestoreAll: mem=%d cpu=0x%x throt=%+v", curMemPrio, curCPU, curThrot)
+	}
+	mu.Unlock()
+	if led2.ApplyBackgroundDyeWithHandle(k2, 0xBEEF) {
+		t.Fatal("expected ApplyBackgroundDyeWithHandle rejected after RestoreAll closed ledger")
+	}
+}
+
+func TestReaperRespectsExtGuardAndLiveForegroundSwitch(t *testing.T) {
+	// 1. Verify on live Windows process that EmptyProcessWorkingSet preserves HARDWS_MAX_ENABLE (or test SoftTrim skip).
+	snap := NewSnapshotter()
+	led := NewLedger()
+	ext := NewExtGuard(map[string]int{"capped.exe": 256})
+	reap := NewReaper(snap, led)
+	reap.SetExtGuard(ext)
+
+	kCapped := ProcKey{PID: 5001, CreateTime: 100}
+	kUncapped := ProcKey{PID: 5002, CreateTime: 100}
+	kSwitchedFgParent := ProcKey{PID: 5003, CreateTime: 100}
+	kSwitchedFgChild := ProcKey{PID: 5004, CreateTime: 101}
+
+	// Pre-populate snapshot CPU samples so softOnly=true (3.0% CPU) triggers.
+	snap.mu.Lock()
+	snap.prevSample = time.Now().Add(-1 * time.Second)
+	snap.hasEverDiff = true
+	snap.prev[5001] = prevProcSample{createTime: 100, totalCPU100ns: 0}
+	snap.prev[5002] = prevProcSample{createTime: 100, totalCPU100ns: 0}
+	snap.mu.Unlock()
+
+	snap.queryForegroundPID = func() uint32 { return 0 }
+	snap.queryAudioPIDs = func(_, _ time.Duration) map[uint32]struct{} { return nil }
+	// 3.0% total system CPU over 1s requires 300_000 * numCPU 100ns units (triggers softOnly: 1.5% <= CPU < 8.0%).
+	cpu3Pct1s := int64(300_000) * int64(snap.numCPU)
+	snap.querySystemProcessBuf = func(buf []byte) ([]byte, error) {
+		raw, names := buildSynthSysProcBuf([]synthProcSpec{
+			{pid: 5001, sessionID: 1, createTime: 100, cpu100ns: cpu3Pct1s, name: "capped.exe", privWS: 32 << 20, ws: 32 << 20},
+			{pid: 5002, sessionID: 1, createTime: 100, cpu100ns: cpu3Pct1s, name: "uncapped.exe", privWS: 16 << 20, ws: 16 << 20},
+			{pid: 5003, sessionID: 1, createTime: 100, cpu100ns: 0, name: "switched.exe", privWS: 12 << 20, ws: 12 << 20},
+			{pid: 5004, ppid: 5003, sessionID: 1, createTime: 101, cpu100ns: 0, name: "switched_child.exe", privWS: 8 << 20, ws: 8 << 20},
+		})
+		runtime.KeepAlive(names)
+		return raw, nil
+	}
+
+	// Arm cap on kCapped via mock capOps.
+	ext.capOps = &capWinAPIOps{
+		openQuota:      func(pid uint32, ct int64) (uintptr, error) { return uintptr(pid), nil },
+		closeHandle:    func(h uintptr) {},
+		getWSQuota:     func(h uintptr) (uintptr, uintptr, uint32, error) { return 200 * 1024, 1400 * 1024, 0, nil },
+		hardCapWS:      func(h uintptr, maxBytes uintptr) error { return nil },
+		restoreWSQuota: func(h uintptr, origMin, origMax uintptr, origFlags uint32) error { return nil },
+		emptyWS:        func(h uintptr) error { return nil },
+		createJob:      func() (uintptr, error) { return 1, nil },
+		setJobMemLimit: func(hJob uintptr, maxBytes uintptr) error { return nil },
+		assignPIDToJob: func(hJob uintptr, pid uint32, ct int64) error { return nil },
+	}
+	if err := ext.ApplyProcessMemoryCap(kCapped, "capped.exe", 256); err != nil {
+		t.Fatalf("ApplyProcessMemoryCap failed: %v", err)
+	}
+
+	// Ledger mock ops so Reaper never tries to OpenProcess fake PIDs.
+	led.procOps = &procPolicyOps{
+		openVerified: func(pid uint32, ct int64) (uintptr, error) { return uintptr(pid), nil },
+		closeHandle:  func(h uintptr) {},
+		getMemPrio:   func(h uintptr) (uint32, error) { return winapi.MemoryPriorityNormal, nil },
+		setMemPrio:   func(h uintptr, prio uint32) error { return nil },
+		getPrioClass: func(h uintptr) uint32 { return winapi.NormalPriorityClass },
+		setPrioClass: func(h uintptr, prio uint32) error { return nil },
+		getPowerThrot: func(h uintptr) (winapi.ProcessPowerThrottlingState, error) {
+			return winapi.ProcessPowerThrottlingState{}, nil
+		},
+		setPowerThrot: func(h uintptr, ctrl, state uint32) error { return nil },
+	}
+
+	var mu sync.Mutex
+	softTrimmed := make(map[uint32]bool)
+	emptied := make(map[uint32]bool)
+	var liveFg atomic.Uint32
+
+	combineStarted := make(chan struct{})
+	combineRelease := make(chan struct{})
+
+	reap.winOps = &reaperWinAPIOps{
+		openVerified: func(pid uint32, ct int64) (uintptr, error) {
+			// Simulate user switching focus to kSwitchedFgParent (5003) mid-reap,
+			// which must protect both 5003 and its child 5004 from dyeing and trimming!
+			liveFg.Store(5003)
+			return uintptr(pid), nil
+		},
+		closeHandle: func(h uintptr) {},
+		emptyWS: func(h uintptr) error {
+			mu.Lock()
+			emptied[uint32(h)] = true
+			mu.Unlock()
+			return nil
+		},
+		softTrimWS: func(h uintptr, targetMaxBytes uintptr) error {
+			mu.Lock()
+			softTrimmed[uint32(h)] = true
+			mu.Unlock()
+			return nil
+		},
+		getForegroundPID: func() uint32 { return liveFg.Load() },
+		queryGlobalMem: func() (winapi.MemoryStatusEx, error) {
+			return winapi.MemoryStatusEx{TotalPhys: 16 << 30, AvailPhys: 8 << 30}, nil
+		},
+		queryMemList:      func() (winapi.SystemMemoryListInformation, error) { return winapi.SystemMemoryListInformation{}, nil },
+		execMemList:       func(cmd uint32) error { return nil },
+		trimSysFileCache:  func() error { return nil },
+		flushModFileCache: func() (int, error) { return 0, nil },
+		flushRegCache:     func() error { return nil },
+		combinePages: func() (uintptr, error) {
+			close(combineStarted)
+			<-combineRelease
+			return 1024, nil
+		},
+	}
+
+	// Idle WaitAsyncPostClean must return immediately.
+	t0 := time.Now()
+	reap.WaitAsyncPostClean(time.Second)
+	if time.Since(t0) > 100*time.Millisecond {
+		t.Fatalf("idle WaitAsyncPostClean took %v", time.Since(t0))
+	}
+
+	rep, err := reap.Reap(TriggerManual, false)
+	if err != nil || rep == nil {
+		t.Fatalf("Reap failed: rep=%+v err=%v", rep, err)
+	}
+
+	mu.Lock()
+	if softTrimmed[kCapped.PID] {
+		t.Fatal("SoftTrimProcessWorkingSet must NOT be called on ExtGuard-capped PID 5001")
+	}
+	if !emptied[kCapped.PID] {
+		t.Fatalf("expected EmptyProcessWorkingSet for capped softOnly PID 5001: emptied=%v", emptied[kCapped.PID])
+	}
+	if !softTrimmed[kUncapped.PID] {
+		t.Fatal("expected SoftTrimProcessWorkingSet on uncapped softOnly PID 5002")
+	}
+	if emptied[kSwitchedFgParent.PID] || softTrimmed[kSwitchedFgParent.PID] || emptied[kSwitchedFgChild.PID] || softTrimmed[kSwitchedFgChild.PID] {
+		t.Fatalf("mid-reap focus switch to 5003 must protect 5003 & child 5004 from trimming: emptied=%v soft=%v", emptied, softTrimmed)
+	}
+	mu.Unlock()
+
+	if led.IsDyed(kSwitchedFgParent) || led.IsDyed(kSwitchedFgChild) {
+		t.Fatal("mid-reap focus switch to 5003 must protect 5003 & child 5004 from dyeing")
+	}
+
+	<-combineStarted
+	// WaitAsyncPostClean with short timeout must return cleanly while combine is blocked.
+	tWait := time.Now()
+	reap.WaitAsyncPostClean(35 * time.Millisecond)
+	if time.Since(tWait) > 500*time.Millisecond {
+		t.Fatalf("WaitAsyncPostClean(35ms) blocked too long: %v", time.Since(tWait))
+	}
+
+	close(combineRelease)
+	reap.WaitAsyncPostClean(2 * time.Second)
+	if reap.combining.Load() {
+		t.Fatal("expected combining == false after WaitAsyncPostClean completed")
+	}
+	reap.Close()
+}
+
+func TestGovernorLowMemNoSpinStopLifecycleGraceAndBlacklist(t *testing.T) {
+	// 1. LowMemoryWatcher does NOT spin on level-triggered hLowMem during pause or cooldown (#9.2).
+	snap := NewSnapshotter()
+	led := NewLedger()
+	reap := NewReaper(snap, led)
+	ext := NewExtGuard(nil)
+	cfg := config.Default()
+	gov := NewGovernor(snap, led, reap, ext, cfg, nil)
+
+	// Verify #9.6 wiring in NewGovernor.
+	reap.cfgMu.RLock()
+	wiredExt := reap.extGuard
+	reap.cfgMu.RUnlock()
+	if wiredExt != ext {
+		t.Fatal("NewGovernor must wire reap.SetExtGuard(extGuard)")
+	}
+
+	var pollCalls atomic.Int32
+	var reapCalls atomic.Int32
+	hEvt, err := winapi.CreateManualResetEvent()
+	if err != nil {
+		t.Fatalf("CreateManualResetEvent: %v", err)
+	}
+	gov.lowMemStopEvt = hEvt
+	gov.lowMemOps = &lowMemWatcherOps{
+		createLowMemNotif: func() (uintptr, error) { return 0x1111, nil },
+		closeHandle:       func(h uintptr) {},
+		waitTwoHandles: func(h0, h1 uintptr, timeoutMs uint32) uint32 {
+			pollCalls.Add(1)
+			select {
+			case <-gov.stopCh:
+				return winapi.WaitObject0
+			default:
+				return winapi.WaitObject1 // level-triggered continuously signaled
+			}
+		},
+		waitHandleTimeout: func(h uintptr, timeoutMs uint32) uint32 { return winapi.WaitObject0 },
+		isFullscreen:      func() bool { return false },
+		reap: func(trigger ReapTrigger, onBattery bool) (*ReapReport, error) {
+			reapCalls.Add(1)
+			return &ReapReport{Trigger: trigger}, nil
+		},
+		queryGlobalMemory: func() (winapi.MemoryStatusEx, error) { return winapi.MemoryStatusEx{}, nil },
+	}
+
+	gov.TogglePauseFor(10 * time.Minute)
+	gov.wg.Add(1)
+	go gov.runLowMemoryWatcher()
+
+	time.Sleep(120 * time.Millisecond)
+	if calls := pollCalls.Load(); calls != 0 {
+		t.Fatalf("runLowMemoryWatcher polled hLowMem %d times while paused (CPU spin bug)", calls)
+	}
+
+	// Unpause -> triggers 1 reap, then enters 3-min cooldown and must NOT keep polling hLowMem.
+	gov.TogglePauseFor(10 * time.Minute)
+	time.Sleep(120 * time.Millisecond)
+	if rc := reapCalls.Load(); rc != 1 {
+		t.Fatalf("reapCalls = %d, want 1", rc)
+	}
+	if pc := pollCalls.Load(); pc != 1 {
+		t.Fatalf("pollCalls during cooldown = %d, want 1 (must not spin during 3-min cooldown)", pc)
+	}
+
+	stopDone := make(chan struct{})
+	go func() {
+		gov.Stop()
+		close(stopDone)
+	}()
+	select {
+	case <-stopDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Governor.Stop() timed out stopping runLowMemoryWatcher")
+	}
+
+	// 2. Full Start() + Stop() with real WinEventHook thread (#9.13) & post-Stop gating (#9.5).
+	snap2 := NewSnapshotter()
+	snap2.queryForegroundPID = func() uint32 { return 0 }
+	snap2.queryAudioPIDs = func(_, _ time.Duration) map[uint32]struct{} { return nil }
+	snap2.querySystemProcessBuf = func(buf []byte) ([]byte, error) {
+		raw, names := buildSynthSysProcBuf(nil)
+		runtime.KeepAlive(names)
+		return raw, nil
+	}
+	gov2 := NewGovernor(snap2, NewLedger(), NewReaper(snap2, NewLedger()), NewExtGuard(nil), config.Default(), nil)
+	if err := gov2.Start(); err != nil {
+		t.Fatalf("gov2.Start() failed: %v", err)
+	}
+	// Schedule a screen-off timer and verify Stop() cancels it without hanging.
+	gov2.mu.Lock()
+	gov2.powerState.OnBattery = true
+	gov2.powerState.DisplayState = winapi.DisplayStateOff
+	gov2.mu.Unlock()
+	gov2.handleDisplayTransition(false)
+
+	done2 := make(chan struct{})
+	go func() {
+		gov2.Stop()
+		close(done2)
+	}()
+	select {
+	case <-done2:
+	case <-time.After(3 * time.Second):
+		t.Fatal("gov2.Stop() timed out after Start()")
+	}
+	// Post-Stop ApplyPolicy & handlePowerBroadcast must be no-ops.
+	gov2.ApplyPolicy(config.Default())
+	gov2.handlePowerBroadcast(winapi.GuidConsoleDisplayState, winapi.DisplayStateOff)
+	gov2.mu.Lock()
+	if gov2.screenOffTimer != nil {
+		gov2.mu.Unlock()
+		t.Fatal("handlePowerBroadcast recreated screenOffTimer after Stop()")
+	}
+	gov2.mu.Unlock()
+
+	// 3. initialBatSwept once per AC->DC transition (#9.8), ProcKey PID reuse + paused pruning (#9.9), and Blacklist pause guard (#9.15).
+	snap3 := NewSnapshotter()
+	led3 := NewLedger()
+	led3.procOps = &procPolicyOps{
+		openVerified: func(pid uint32, ct int64) (uintptr, error) { return uintptr(pid), nil },
+		closeHandle:  func(h uintptr) {},
+		getMemPrio:   func(h uintptr) (uint32, error) { return winapi.MemoryPriorityNormal, nil },
+		setMemPrio:   func(h uintptr, prio uint32) error { return nil },
+		getPrioClass: func(h uintptr) uint32 { return winapi.NormalPriorityClass },
+		setPrioClass: func(h uintptr, prio uint32) error { return nil },
+		getPowerThrot: func(h uintptr) (winapi.ProcessPowerThrottlingState, error) {
+			return winapi.ProcessPowerThrottlingState{}, nil
+		},
+		setPowerThrot: func(h uintptr, ctrl, state uint32) error { return nil },
+	}
+	cfg3 := config.Default()
+	cfg3.DCGraceSeconds = 30
+	cfg3.BlacklistThrottleForeground = true
+	cfg3.BlacklistRules = []config.ProcessRule{{Pattern: "evil.exe", Enabled: true}}
+	gov3 := NewGovernor(snap3, led3, NewReaper(snap3, led3), nil, cfg3, nil)
+
+	kDead := ProcKey{PID: 5555, CreateTime: 100}
+	kReused := ProcKey{PID: 5555, CreateTime: 999}
+	kNewBG := ProcKey{PID: 6001, CreateTime: 500}
+	kEvilFG := ProcKey{PID: 7001, CreateTime: 600}
+
+	liveSpecs := []synthProcSpec{
+		{pid: kReused.PID, sessionID: 1, createTime: kReused.CreateTime, name: "reused.exe"},
+		{pid: kEvilFG.PID, sessionID: 1, createTime: kEvilFG.CreateTime, name: "evil.exe"},
+	}
+	snap3.queryForegroundPID = func() uint32 { return kEvilFG.PID }
+	snap3.queryAudioPIDs = func(_, _ time.Duration) map[uint32]struct{} { return nil }
+	snap3.querySystemProcessBuf = func(buf []byte) ([]byte, error) {
+		raw, names := buildSynthSysProcBuf(liveSpecs)
+		runtime.KeepAlive(names)
+		return raw, nil
+	}
+
+	// (#9.15) While paused, BlacklistThrottleForeground must NOT dye evil.exe on focus.
+	gov3.TogglePauseFor(10 * time.Minute)
+	gov3.handleForegroundFocusEvent(kEvilFG.PID)
+	if led3.IsDyed(kEvilFG) {
+		t.Fatal("BlacklistThrottleForeground must not dye foreground blacklisted process while paused")
+	}
+
+	// (#9.9) While paused, dead unfocusedSince entries must still be pruned.
+	gov3.mu.Lock()
+	gov3.unfocusedSince[kDead] = time.Now().Add(-5 * time.Minute)
+	gov3.mu.Unlock()
+	_ = gov3.processPendingGraceQueue()
+	gov3.mu.Lock()
+	if _, still := gov3.unfocusedSince[kDead]; still {
+		gov3.mu.Unlock()
+		t.Fatal("expected dead unfocusedSince entry pruned even while IsPaused() is true")
+	}
+	gov3.mu.Unlock()
+
+	// Unpause -> focus dyes evil.exe when BlacklistThrottleForeground=true.
+	gov3.TogglePauseFor(10 * time.Minute)
+	gov3.handleForegroundFocusEvent(kEvilFG.PID)
+	if !led3.IsDyed(kEvilFG) {
+		t.Fatal("expected evil.exe dyed on focus once resumed")
+	}
+
+	// (#9.8 + #9.9) On battery: first pass sweeps kReused (once!), second pass must NOT stamp kNewBG with now-grace.
+	gov3.mu.Lock()
+	gov3.powerState.OnBattery = true
+	gov3.appliedBatMode = true
+	gov3.unfocusedSince[kDead] = time.Now().Add(-5 * time.Minute) // stale PID=5555 CreateTime=100
+	gov3.mu.Unlock()
+
+	// First battery pass: initialBatSwept sweeps kReused, prunes kDead (CreateTime mismatch).
+	_ = gov3.processPendingGraceQueue()
+	if !led3.IsDyed(kReused) {
+		t.Fatal("expected initial battery sweep to dye kReused on first pass")
+	}
+
+	// Second pass with new background process kNewBG: must NOT immediately dye kNewBG with 0s grace!
+	liveSpecs = append(liveSpecs, synthProcSpec{pid: kNewBG.PID, sessionID: 1, createTime: kNewBG.CreateTime, name: "newbg.exe"})
+	_ = gov3.processPendingGraceQueue()
+	if led3.IsDyed(kNewBG) {
+		t.Fatal("second battery pass must NOT stamp untracked process with now.Add(-grace)")
+	}
+
+	// Transition DC -> AC -> DC resets initialBatSwept so next battery pass sweeps once again.
+	gov3.mu.Lock()
+	gov3.powerState.OnBattery = false
+	gov3.mu.Unlock()
+	gov3.reconcilePowerMode(false)
+	gov3.mu.Lock()
+	gov3.powerState.OnBattery = true
+	gov3.mu.Unlock()
+	gov3.reconcilePowerMode(false)
+	gov3.mu.Lock()
+	sweptReset := !gov3.initialBatSwept
+	gov3.mu.Unlock()
+	if !sweptReset {
+		t.Fatal("expected initialBatSwept reset on AC->DC transition")
+	}
+	_ = gov3.processPendingGraceQueue()
+	if !led3.IsDyed(kNewBG) {
+		t.Fatal("expected AC->DC transition to allow one initial battery sweep")
+	}
+
+	// (#9.5) Display wake while hibernateIdleForegroundOnScreenOff is running must not leave foreground dyed.
+	hibSnap := NewSnapshotter()
+	hibLed := NewLedger()
+	hibLed.procOps = led3.procOps
+	hibGov := NewGovernor(hibSnap, hibLed, NewReaper(hibSnap, hibLed), nil, config.Default(), nil)
+	kHibFG := ProcKey{PID: 8001, CreateTime: 1}
+	capEnter := make(chan struct{})
+	capRel := make(chan struct{})
+	hibSnap.queryForegroundPID = func() uint32 { return kHibFG.PID }
+	hibSnap.queryAudioPIDs = func(_, _ time.Duration) map[uint32]struct{} { return nil }
+	hibSnap.querySystemProcessBuf = func(buf []byte) ([]byte, error) {
+		close(capEnter)
+		<-capRel
+		raw, names := buildSynthSysProcBuf([]synthProcSpec{
+			{pid: kHibFG.PID, sessionID: 1, createTime: kHibFG.CreateTime, name: "fgapp.exe"},
+		})
+		runtime.KeepAlive(names)
+		return raw, nil
+	}
+	hibGov.mu.Lock()
+	hibGov.powerState.OnBattery = true
+	hibGov.powerState.DisplayState = winapi.DisplayStateOff
+	hibGov.mu.Unlock()
+
+	hibDone := make(chan struct{})
+	go func() {
+		hibGov.hibernateIdleForegroundOnScreenOff()
+		close(hibDone)
+	}()
+	<-capEnter
+	// Display wakes up before Capture finishes!
+	hibGov.mu.Lock()
+	hibGov.powerState.DisplayState = winapi.DisplayStateOn
+	hibGov.mu.Unlock()
+	close(capRel)
+	<-hibDone
+	if hibLed.IsDyed(kHibFG) {
+		t.Fatal("hibernateIdleForegroundOnScreenOff must not dye foreground when display already woke up")
+	}
+}
+
+func TestHelperSleepProcess(t *testing.T) {
+	if os.Getenv("VEILMEM_TEST_SLEEPER") != "1" {
+		return
+	}
+	time.Sleep(15 * time.Second)
+}
+
+func TestRealOSProcessPartialMaskAndHardCapPreserve(t *testing.T) {
+	cmd := exec.Command(os.Args[0], "-test.run=^TestHelperSleepProcess$")
+	cmd.Env = append(os.Environ(), "VEILMEM_TEST_SLEEPER=1")
+	if err := cmd.Start(); err != nil {
+		t.Fatalf("failed to start sleeper subprocess: %v", err)
+	}
+	defer func() {
+		if cmd.Process != nil {
+			_ = cmd.Process.Kill()
+		}
+		_ = cmd.Wait()
+	}()
+
+	pid := uint32(cmd.Process.Pid)
+	var key ProcKey
+	snap := NewSnapshotter()
+	for i := 0; i < 20; i++ {
+		st, err := snap.Capture(false)
+		if err == nil {
+			if p, ok := st.Procs[pid]; ok && p.Key.CreateTime > 0 {
+				key = p.Key
+				break
+			}
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if key.PID == 0 {
+		t.Fatalf("helper PID %d did not appear in snapshot", pid)
+	}
+
+	h, err := winapi.OpenVerifiedProcess(key.PID, key.CreateTime)
+	if err != nil || h == 0 {
+		t.Fatalf("OpenVerifiedProcess failed: %v", err)
+	}
+	defer winapi.CloseHandle(h)
+
+	// 1. Real Windows kernel verification of #9.14 partial PowerThrottling mask preservation.
+	if err := winapi.SetProcessPowerThrottling(h, winapi.ProcessPowerThrottlingExecutionSpeed, 0); err != nil {
+		t.Fatalf("SetProcessPowerThrottling(0x1, 0) failed: %v", err)
+	}
+	beforeThrot, err := winapi.GetProcessPowerThrottling(h)
+	if err != nil {
+		t.Fatalf("GetProcessPowerThrottling before dye failed: %v", err)
+	}
+	if beforeThrot.ControlMask != winapi.ProcessPowerThrottlingExecutionSpeed {
+		t.Fatalf("unexpected initial ControlMask on Windows: 0x%X", beforeThrot.ControlMask)
+	}
+
+	led := NewLedger()
+	if !led.ApplyBackgroundDyeWithHandle(key, h) {
+		t.Fatal("ApplyBackgroundDyeWithHandle failed")
+	}
+	if !led.RestoreProcess(key) {
+		t.Fatal("RestoreProcess failed")
+	}
+	afterThrot, err := winapi.GetProcessPowerThrottling(h)
+	if err != nil {
+		t.Fatalf("GetProcessPowerThrottling after restore failed: %v", err)
+	}
+	if afterThrot.ControlMask != beforeThrot.ControlMask || afterThrot.StateMask != beforeThrot.StateMask {
+		t.Fatalf("real OS partial throttle mask mismatch: got %+v, want %+v", afterThrot, beforeThrot)
+	}
+
+	// 2. Real Windows kernel verification of #9.6: HardCap + EmptyProcessWorkingSet vs SoftTrimProcessWorkingSet.
+	eg := NewExtGuard(nil)
+	if err := eg.ApplyProcessMemoryCap(key, "sleeper.exe", 128); err != nil {
+		t.Fatalf("ApplyProcessMemoryCap failed: %v", err)
+	}
+	defer eg.ReleaseAll()
+
+	if err := winapi.EmptyProcessWorkingSet(h); err != nil {
+		t.Fatalf("EmptyProcessWorkingSet failed: %v", err)
+	}
+	_, _, flagsAfterEmpty, err := winapi.GetProcessWorkingSetQuota(h)
+	if err != nil {
+		t.Fatalf("GetProcessWorkingSetQuota failed: %v", err)
+	}
+	if flagsAfterEmpty&winapi.QuotaLimitsHardWSMaxEnable == 0 {
+		t.Fatalf("EmptyProcessWorkingSet cleared HARDWS_MAX_ENABLE: 0x%X", flagsAfterEmpty)
+	}
+
+	// Verify LiftProcessMemoryCap cleanly removes the hard cap on the real process.
+	if !eg.LiftProcessMemoryCap(key) {
+		t.Fatal("LiftProcessMemoryCap returned false")
+	}
+	_, _, flagsAfterLift, err := winapi.GetProcessWorkingSetQuota(h)
+	if err != nil {
+		t.Fatalf("GetProcessWorkingSetQuota after lift failed: %v", err)
+	}
+	if flagsAfterLift&winapi.QuotaLimitsHardWSMaxEnable != 0 {
+		t.Fatalf("LiftProcessMemoryCap did not clear HARDWS_MAX_ENABLE: 0x%X", flagsAfterLift)
 	}
 }

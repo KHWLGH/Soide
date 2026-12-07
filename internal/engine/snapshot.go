@@ -211,19 +211,24 @@ var treeRootStoppers = map[string]struct{}{
 
 // Snapshotter reuses a single byte buffer across calls to avoid GC churn on the fast path.
 type Snapshotter struct {
-	mu                  sync.Mutex
-	buf                 []byte
-	prev                map[uint32]prevProcSample
-	prevSample          time.Time
-	hasEverDiff         bool
-	selfPID             uint32
-	numCPU              float64
-	whitelistExact      map[string]struct{}
-	whitelistWildcards  []string
-	blacklistExact      map[string]struct{}
-	blacklistWildcards  []string
-	disabledCore        map[string]struct{}
-	blacklistThrottleFg bool
+	mu                    sync.Mutex
+	buf                   []byte
+	prev                  map[uint32]prevProcSample
+	prevSample            time.Time
+	hasEverDiff           bool
+	selfPID               uint32
+	numCPU                float64
+	whitelistExact        map[string]struct{}
+	whitelistWildcards    []string
+	runtimeExact          map[string]struct{}
+	runtimeWildcards      []string
+	blacklistExact        map[string]struct{}
+	blacklistWildcards    []string
+	disabledCore          map[string]struct{}
+	blacklistThrottleFg   bool
+	querySystemProcessBuf func([]byte) ([]byte, error)
+	queryAudioPIDs        func(staleAfter, maxAge time.Duration) map[uint32]struct{}
+	queryForegroundPID    func() uint32
 }
 
 func NewSnapshotter() *Snapshotter {
@@ -237,6 +242,7 @@ func NewSnapshotter() *Snapshotter {
 		selfPID:        uint32(os.Getpid()),
 		numCPU:         nCPU,
 		whitelistExact: make(map[string]struct{}),
+		runtimeExact:   make(map[string]struct{}),
 		blacklistExact: make(map[string]struct{}),
 		disabledCore:   make(map[string]struct{}),
 	}
@@ -322,11 +328,43 @@ func (s *Snapshotter) AddCustomExclusions(names ...string) {
 	s.mu.Unlock()
 }
 
+// SetRuntimeExclusions stores transient CLI whitelist exclusions separately from SetRuleLists
+// so ApplyPolicy and config saves never overwrite or persist -exclude rules.
+func (s *Snapshotter) SetRuntimeExclusions(names []string) {
+	rules := make([]config.ProcessRule, 0, len(names))
+	for _, n := range names {
+		t := strings.ToLower(strings.TrimSpace(n))
+		if t != "" {
+			rules = append(rules, config.ProcessRule{Pattern: t, Enabled: true})
+		}
+	}
+	rtExact, rtWild := splitExactAndWildcard(rules)
+	s.mu.Lock()
+	s.runtimeExact = rtExact
+	s.runtimeWildcards = rtWild
+	s.mu.Unlock()
+}
+
+func (s *Snapshotter) BlacklistThrottleForeground() bool {
+	s.mu.Lock()
+	v := s.blacklistThrottleFg
+	s.mu.Unlock()
+	return v
+}
+
 func (s *Snapshotter) matchWhitelistLocked(lower string) (string, bool) {
 	if _, ok := s.whitelistExact[lower]; ok {
 		return lower, true
 	}
 	for _, pat := range s.whitelistWildcards {
+		if config.MatchProcessPattern(pat, lower) {
+			return pat, true
+		}
+	}
+	if _, ok := s.runtimeExact[lower]; ok {
+		return lower, true
+	}
+	for _, pat := range s.runtimeWildcards {
 		if config.MatchProcessPattern(pat, lower) {
 			return pat, true
 		}
@@ -350,11 +388,32 @@ func (s *Snapshotter) matchBlacklistLocked(lower string) (string, bool) {
 // computes CPU/PageFault deltas over a >=250ms window (preserving cached CPU% across sub-250ms calls),
 // and evaluates the multi-layer immunity shield + wildcard whitelist/blacklist rules.
 func (s *Snapshotter) Capture(includeAudio bool) (*SystemSnapshot, error) {
+	// Query COM CoreAudio and foreground HWND outside s.mu so slow audio drivers
+	// never block Snapshotter.Capture(false) UI/focus-loop callers.
+	var audioPIDs map[uint32]struct{}
+	if includeAudio {
+		if s.queryAudioPIDs != nil {
+			audioPIDs = s.queryAudioPIDs(2*time.Second, 6*time.Second)
+		} else {
+			audioPIDs = winapi.QueryActiveAudioPIDsFast(2*time.Second, 6*time.Second)
+		}
+	}
+	var fgPID uint32
+	if s.queryForegroundPID != nil {
+		fgPID = s.queryForegroundPID()
+	} else {
+		fgPID = winapi.GetForegroundPID()
+	}
+
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
 	var err error
-	s.buf, err = winapi.QuerySystemProcessBuffer(s.buf)
+	if s.querySystemProcessBuf != nil {
+		s.buf, err = s.querySystemProcessBuf(s.buf)
+	} else {
+		s.buf, err = winapi.QuerySystemProcessBuffer(s.buf)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -364,12 +423,6 @@ func (s *Snapshotter) Capture(includeAudio bool) (*SystemSnapshot, error) {
 	isFirstSample := s.prevSample.IsZero()
 	advanceWindow := !isFirstSample && elapsed >= minCPUSampleWindow
 	wallDelta100ns := float64(elapsed.Nanoseconds()) / 100.0
-
-	fgPID := winapi.GetForegroundPID()
-	var audioPIDs map[uint32]struct{}
-	if includeAudio {
-		audioPIDs = winapi.QueryActiveAudioPIDsFast(2*time.Second, 6*time.Second)
-	}
 
 	snap := &SystemSnapshot{
 		TakenAt:          now,
@@ -389,7 +442,7 @@ func (s *Snapshotter) Capture(includeAudio bool) (*SystemSnapshot, error) {
 	var vmmemWSLBytes, vmmemGenericBytes int64
 
 	offset := uint32(0)
-	for {
+	for len(s.buf) >= int(unsafe.Sizeof(winapi.SystemProcessInformation{})) {
 		spi := (*winapi.SystemProcessInformation)(unsafe.Pointer(&s.buf[offset]))
 		pid := uint32(spi.UniqueProcessId)
 		ppid := uint32(spi.InheritedFromUniqueProcessId)
@@ -442,7 +495,8 @@ func (s *Snapshotter) Capture(includeAudio bool) (*SystemSnapshot, error) {
 				}
 			}
 
-			commitBytes := int64(spi.PrivatePageCount) * 4096
+			// On Windows amd64, SYSTEM_PROCESS_INFORMATION.PrivatePageCount is already in bytes.
+			commitBytes := int64(spi.PrivatePageCount)
 			if pfUsage := int64(spi.PagefileUsage); pfUsage > commitBytes {
 				commitBytes = pfUsage
 			}

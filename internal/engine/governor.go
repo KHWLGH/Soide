@@ -54,6 +54,16 @@ func winEventForegroundProc(
 	return 0
 }
 
+type lowMemWatcherOps struct {
+	createLowMemNotif func() (uintptr, error)
+	closeHandle       func(h uintptr)
+	waitTwoHandles    func(h0, h1 uintptr, timeoutMs uint32) uint32
+	waitHandleTimeout func(h uintptr, timeoutMs uint32) uint32
+	isFullscreen      func() bool
+	reap              func(trigger ReapTrigger, onBattery bool) (*ReapReport, error)
+	queryGlobalMemory func() (winapi.MemoryStatusEx, error)
+}
+
 type Governor struct {
 	snapshotter *Snapshotter
 	ledger      *Ledger
@@ -62,40 +72,49 @@ type Governor struct {
 	activity    *ActivityLog
 	logger      *log.Logger
 
-	mu                sync.Mutex
-	policy            config.Config
-	powerState        winapi.PowerStateSnapshot
-	appliedBatMode    bool
-	pausedUntil       time.Time
-	initialACSwept    bool
-	lastFgPID         uint32
-	lastFgTree        []ProcKey
-	screenHibernated  []ProcKey
-	unfocusedSince    map[uint32]time.Time
-	lastAutoReap      time.Time
-	lastIntervalClean time.Time
-	lastISLCClean     time.Time
-	lastHouseKeeping  time.Time
-	lastSlowMaint     time.Time
-	lastCapEnforce    time.Time
-	lastReport        *ReapReport
-	sessionCleanCount int
-	sessionFreedMB    float64
-	screenOffTimer    *time.Timer
-	onStateChange     func()
-	onTrayRefresh     func()
-	onAutoCleanDone   func(*ReapReport)
+	mu                  sync.Mutex
+	stopped             bool
+	policy              config.Config
+	powerState          winapi.PowerStateSnapshot
+	appliedBatMode      bool
+	pausedUntil         time.Time
+	initialACSwept      bool
+	initialBatSwept     bool
+	lastFgPID           uint32
+	lastFgKey           ProcKey
+	lastFgTree          []ProcKey
+	screenHibernated    []ProcKey
+	unfocusedSince      map[ProcKey]time.Time
+	lastAutoReap        time.Time
+	lastIntervalClean   time.Time
+	lastISLCClean       time.Time
+	lastHouseKeeping    time.Time
+	lastSlowMaint       time.Time
+	lastCapEnforce      time.Time
+	lastReport          *ReapReport
+	sessionCleanCount   int
+	sessionFreedMB      float64
+	screenOffTimer      *time.Timer
+	batteryOverlayTimer *time.Timer
+	onStateChange       func()
+	onTrayRefresh       func()
+	onAutoCleanDone     func(*ReapReport)
 
 	focusCh       chan uint32
 	powerWakeCh   chan struct{}
+	lowMemWakeCh  chan struct{}
 	stopCh        chan struct{}
 	hookReadyCh   chan struct{}
 	hookDoneCh    chan struct{}
 	lowMemStopEvt uintptr
 	hookStarted   atomic.Bool
 	hookThreadID  atomic.Uint32
+	hookReadyOnce sync.Once
 	wg            sync.WaitGroup
+	asyncWG       sync.WaitGroup
 	stopOnce      sync.Once
+
+	lowMemOps *lowMemWatcherOps
 }
 
 func NewGovernor(
@@ -112,6 +131,7 @@ func NewGovernor(
 	reaper.SetACBackgroundEco(cfg.ACBackgroundEco)
 	reaper.SetEcoCPUCeilingPct(cfg.EcoCPUCeilingPct)
 	reaper.SetCleanAreas(cfg.CleanAreas)
+	reaper.SetExtGuard(extGuard)
 	snapshotter.SetRuleLists(cfg.WhitelistRules, cfg.BlacklistRules, cfg.DisabledCoreWhitelist, cfg.BlacklistThrottleForeground)
 	if extGuard != nil {
 		extGuard.SetPolicy(cfg.ProcessMemoryCapsMB, cfg.MemoryCapMode, cfg.MemoryCapAggregateMultiProc)
@@ -127,9 +147,10 @@ func NewGovernor(
 		policy:         cfg,
 		powerState:     initPower,
 		appliedBatMode: initPower.OnBattery || initPower.BatterySaverOn,
-		unfocusedSince: make(map[uint32]time.Time, 64),
+		unfocusedSince: make(map[ProcKey]time.Time, 64),
 		focusCh:        make(chan uint32, 32),
 		powerWakeCh:    make(chan struct{}, 4),
+		lowMemWakeCh:   make(chan struct{}, 1),
 		stopCh:         make(chan struct{}),
 		hookReadyCh:    make(chan struct{}),
 		hookDoneCh:     make(chan struct{}),
@@ -171,7 +192,14 @@ func (g *Governor) TogglePauseFor(d time.Duration) bool {
 	now := time.Now()
 	if now.Before(g.pausedUntil) {
 		g.pausedUntil = time.Time{}
+		stopped := g.stopped
 		g.mu.Unlock()
+		if !stopped && g.lowMemWakeCh != nil {
+			select {
+			case g.lowMemWakeCh <- struct{}{}:
+			default:
+			}
+		}
 		g.activity.Add(ActivityPower, "恢复自动优化", "继续后台节能与自动内存清理")
 		g.notifyStateChange()
 		return false
@@ -194,9 +222,32 @@ func (g *Governor) IsPaused() (bool, time.Duration) {
 	return true, rem
 }
 
+func (g *Governor) isStopped() bool {
+	g.mu.Lock()
+	s := g.stopped
+	g.mu.Unlock()
+	return s
+}
+
+func (g *Governor) cancelTimerLocked(tm **time.Timer) {
+	if *tm != nil {
+		if (*tm).Stop() {
+			g.asyncWG.Done()
+		}
+		*tm = nil
+	}
+}
+
 func (g *Governor) ApplyPolicy(cfg config.Config) {
 	cfg.Normalize()
 	g.mu.Lock()
+	if g.stopped {
+		g.mu.Unlock()
+		return
+	}
+	g.asyncWG.Add(1)
+	defer g.asyncWG.Done()
+
 	prevInterval := g.policy.AutoCleanIntervalMin
 	prevACEco := g.policy.ACBackgroundEco
 	g.policy = cfg
@@ -223,6 +274,10 @@ func (g *Governor) ApplyPolicy(cfg config.Config) {
 		g.extGuard.SetPolicy(cfg.ProcessMemoryCapsMB, cfg.MemoryCapMode, cfg.MemoryCapAggregateMultiProc)
 	}
 
+	if g.isStopped() {
+		return
+	}
+
 	if prioChanged {
 		if updated := g.ledger.ApplyEcoPriorityToExisting(); updated > 0 {
 			prioLabel := "标准（低于正常优先级）"
@@ -235,8 +290,14 @@ func (g *Governor) ApplyPolicy(cfg config.Config) {
 	}
 
 	g.applyBatteryHardwareProfile(onBat, cfg)
+	if g.isStopped() {
+		return
+	}
 
 	if snap, err := g.snapshotter.Capture(false); err == nil {
+		if g.isStopped() {
+			return
+		}
 		g.ledger.PruneDead(snap.AliveKeys)
 		if g.extGuard != nil {
 			res := g.extGuard.EnforcePersistentCaps(snap)
@@ -264,9 +325,11 @@ func (g *Governor) ApplyPolicy(cfg config.Config) {
 		}
 
 		// Immediately enforce Blacklist rules on currently running matching processes.
-		if blCount, names := g.enforceBlacklistSnapshot(snap, cfg.BlacklistThrottleForeground); blCount > 0 {
-			g.logf("[Blacklist] Immediately throttled %d blacklisted processes (%s)", blCount, summarizeNames(names, blCount))
-			g.activity.Add(ActivityRule, fmt.Sprintf("黑名单强制节能 %d 个进程", blCount), summarizeNames(names, blCount))
+		if !g.isStopped() {
+			if blCount, names := g.enforceBlacklistSnapshot(snap, cfg.BlacklistThrottleForeground); blCount > 0 {
+				g.logf("[Blacklist] Immediately throttled %d blacklisted processes (%s)", blCount, summarizeNames(names, blCount))
+				g.activity.Add(ActivityRule, fmt.Sprintf("黑名单强制节能 %d 个进程", blCount), summarizeNames(names, blCount))
+			}
 		}
 	} else if !onBat && !cfg.ACBackgroundEco {
 		if restored := g.ledger.RestoreAllProcesses(); restored > 0 {
@@ -285,22 +348,43 @@ func (g *Governor) ApplyPolicy(cfg config.Config) {
 // applyBatteryHardwareProfile synchronizes Windows power overlay, CPU boost, CPU max state,
 // and 60Hz display refresh rate with the active AC/DC state and user preferences.
 func (g *Governor) applyBatteryHardwareProfile(onBat bool, pol config.Config) {
+	g.mu.Lock()
+	g.cancelTimerLocked(&g.batteryOverlayTimer)
+	stopped := g.stopped
+	g.mu.Unlock()
+	if stopped {
+		return
+	}
+
 	if onBat {
 		if pol.AutoBatteryOverlay {
 			if ok := g.ledger.SwitchToBatteryOverlay(); ok {
 				g.logf("[Power] DC power mode -> Best Power Efficiency (perSourceAPI=%v)", winapi.HasPerSourcePowerModeAPI())
 				if !winapi.HasPerSourcePowerModeAPI() {
-					time.AfterFunc(300*time.Millisecond, func() {
-						if g.isBatteryMode() {
+					g.mu.Lock()
+					if !g.stopped {
+						g.cancelTimerLocked(&g.batteryOverlayTimer)
+						g.asyncWG.Add(1)
+						var tm *time.Timer
+						tm = time.AfterFunc(300*time.Millisecond, func() {
+							defer g.asyncWG.Done()
 							g.mu.Lock()
+							if g.batteryOverlayTimer == tm {
+								g.batteryOverlayTimer = nil
+							}
+							stoppedNow := g.stopped
+							batNow := g.powerState.OnBattery || g.powerState.BatterySaverOn
 							stillWant := g.policy.AutoBatteryOverlay
 							g.mu.Unlock()
-							if stillWant {
-								g.ledger.SwitchToBatteryOverlay()
-								g.notifyStateChange()
+							if stoppedNow || !batNow || !stillWant {
+								return
 							}
-						}
-					})
+							g.ledger.SwitchToBatteryOverlay()
+							g.notifyStateChange()
+						})
+						g.batteryOverlayTimer = tm
+					}
+					g.mu.Unlock()
 				}
 			} else {
 				g.logf("[Power] Warning: failed to switch DC power mode to Best Power Efficiency")
@@ -375,6 +459,9 @@ func (g *Governor) Start() error {
 		if snap.ForegroundPID != 0 {
 			g.mu.Lock()
 			g.lastFgPID = snap.ForegroundPID
+			if fgP, ok := snap.Procs[snap.ForegroundPID]; ok {
+				g.lastFgKey = fgP.Key
+			}
 			g.lastFgTree = snap.ForegroundTree
 			g.mu.Unlock()
 		}
@@ -422,37 +509,72 @@ func (g *Governor) Stop() {
 		g.SetOnStateChange(nil)
 		g.SetOnTrayRefresh(nil)
 		g.SetOnAutoCleanDone(nil)
+
+		g.mu.Lock()
+		g.stopped = true
+		g.cancelTimerLocked(&g.screenOffTimer)
+		g.cancelTimerLocked(&g.batteryOverlayTimer)
+		g.mu.Unlock()
+
 		close(g.stopCh)
 		winapi.SignalEvent(g.lowMemStopEvt)
 		winapi.UnsubscribePowerNotifications()
 
+		hookTimedOut := false
 		if g.hookStarted.Load() {
 			<-g.hookReadyCh
 			if tid := g.hookThreadID.Load(); tid != 0 {
-				for i := 0; i < 20; i++ {
+				ticker := time.NewTicker(5 * time.Millisecond)
+				deadline := time.NewTimer(5 * time.Second)
+			waitHookLoop:
+				for {
 					select {
 					case <-g.hookDoneCh:
-						i = 20
+						break waitHookLoop
 					default:
-						winapi.PostQuitToThread(tid)
-						time.Sleep(5 * time.Millisecond)
 					}
+					winapi.PostQuitToThread(tid)
+					select {
+					case <-g.hookDoneCh:
+						break waitHookLoop
+					case <-ticker.C:
+					case <-deadline.C:
+						hookTimedOut = true
+						g.logf("[FocusHook] Warning: timed out waiting for WinEvent thread %d to exit", tid)
+						break waitHookLoop
+					}
+				}
+				ticker.Stop()
+				deadline.Stop()
+			} else {
+				select {
+				case <-g.hookDoneCh:
+				case <-time.After(2 * time.Second):
+					hookTimedOut = true
 				}
 			}
 		}
 
-		g.wg.Wait()
+		if hookTimedOut {
+			wgDone := make(chan struct{})
+			go func() {
+				g.wg.Wait()
+				close(wgDone)
+			}()
+			select {
+			case <-wgDone:
+			case <-time.After(2 * time.Second):
+			}
+		} else {
+			g.wg.Wait()
+		}
+		g.asyncWG.Wait()
+
 		if g.lowMemStopEvt != 0 {
 			winapi.CloseHandle(g.lowMemStopEvt)
 			g.lowMemStopEvt = 0
 		}
 		activeGovernor.CompareAndSwap(g, nil)
-
-		g.mu.Lock()
-		if g.screenOffTimer != nil {
-			g.screenOffTimer.Stop()
-		}
-		g.mu.Unlock()
 
 		var jobsReleased int
 		if g.extGuard != nil {
@@ -506,6 +628,10 @@ func (g *Governor) SetOverlayMode(idx int) error {
 func (g *Governor) CurrentPowerState() winapi.PowerStateSnapshot {
 	live := winapi.QuerySystemPower()
 	g.mu.Lock()
+	if g.stopped {
+		g.mu.Unlock()
+		return live
+	}
 	live.DisplayState = g.powerState.DisplayState
 	g.powerState = live
 	g.mu.Unlock()
@@ -515,17 +641,27 @@ func (g *Governor) CurrentPowerState() winapi.PowerStateSnapshot {
 
 func (g *Governor) reconcilePowerMode(forceNotify bool) {
 	g.mu.Lock()
+	if g.stopped {
+		g.mu.Unlock()
+		return
+	}
 	ps := g.powerState
 	nowBat := ps.OnBattery || ps.BatterySaverOn
 	modeChanged := nowBat != g.appliedBatMode
 	if modeChanged {
 		g.appliedBatMode = nowBat
+		if nowBat {
+			g.initialBatSwept = false
+		}
 	}
 	pol := g.policy
 	g.mu.Unlock()
 
 	if modeChanged {
 		g.applyBatteryHardwareProfile(nowBat, pol)
+		if g.isStopped() {
+			return
+		}
 		if nowBat {
 			g.logf("[Power] Switched to DC/Saver (%d%%) -> EcoQoS grace=%s",
 				ps.BatteryPercent, g.CurrentGraceDuration())
@@ -638,6 +774,12 @@ func (g *Governor) triggerUserReap(trigger ReapTrigger, overrideAreas *config.Cl
 func (g *Governor) runPinnedWinEventThread() {
 	defer g.wg.Done()
 	defer close(g.hookDoneCh)
+	markHookReady := func() {
+		g.hookReadyOnce.Do(func() {
+			close(g.hookReadyCh)
+		})
+	}
+	defer markHookReady()
 
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
@@ -649,7 +791,7 @@ func (g *Governor) runPinnedWinEventThread() {
 	winapi.EnsureThreadMessageQueue()
 	g.hookThreadID.Store(winapi.CurrentThreadID())
 	hHook := winapi.InstallForegroundHook(fgHookCbPtr)
-	close(g.hookReadyCh)
+	markHookReady()
 
 	if hHook == 0 {
 		g.logf("[FocusHook] Warning: SetWinEventHook returned NULL")
@@ -678,6 +820,13 @@ func (g *Governor) handlePowerBroadcast(setting winapi.GUID, val uint32) {
 	var displayOn bool
 
 	g.mu.Lock()
+	if g.stopped {
+		g.mu.Unlock()
+		return
+	}
+	g.asyncWG.Add(1)
+	defer g.asyncWG.Done()
+
 	switch setting {
 	case winapi.GuidACDCPowerSource:
 		onBat := val == winapi.PowerSourceDC || val == winapi.PowerSourceUPS
@@ -709,20 +858,25 @@ func (g *Governor) handlePowerBroadcast(setting winapi.GUID, val uint32) {
 	}
 	g.mu.Unlock()
 
+	if g.isStopped() {
+		return
+	}
+
 	if pctOrStatusChanged {
 		g.reconcilePowerMode(true)
 	}
 
-	if displayChanged {
+	if displayChanged && !g.isStopped() {
 		g.handleDisplayTransition(displayOn)
 	}
 }
 
 func (g *Governor) handleDisplayTransition(displayOn bool) {
 	g.mu.Lock()
-	if g.screenOffTimer != nil {
-		g.screenOffTimer.Stop()
-		g.screenOffTimer = nil
+	g.cancelTimerLocked(&g.screenOffTimer)
+	if g.stopped {
+		g.mu.Unlock()
+		return
 	}
 	onBat := g.powerState.OnBattery || g.powerState.BatterySaverOn
 	allowScreenHib := g.policy.ScreenOffHibernate
@@ -750,21 +904,42 @@ func (g *Governor) handleDisplayTransition(displayOn bool) {
 	g.notifyStateChange()
 	if onBat && allowScreenHib {
 		g.mu.Lock()
-		g.screenOffTimer = time.AfterFunc(displayOffHibernateDelay, func() {
-			g.hibernateIdleForegroundOnScreenOff()
-		})
+		if !g.stopped && g.powerState.DisplayState == winapi.DisplayStateOff {
+			g.cancelTimerLocked(&g.screenOffTimer)
+			g.asyncWG.Add(1)
+			var tm *time.Timer
+			tm = time.AfterFunc(displayOffHibernateDelay, func() {
+				defer g.asyncWG.Done()
+				g.mu.Lock()
+				if g.screenOffTimer == tm {
+					g.screenOffTimer = nil
+				}
+				stoppedNow := g.stopped
+				g.mu.Unlock()
+				if stoppedNow {
+					return
+				}
+				g.hibernateIdleForegroundOnScreenOff()
+			})
+			g.screenOffTimer = tm
+		}
 		g.mu.Unlock()
 	}
+}
+
+func (g *Governor) canScreenOffHibernate() (bool, float64) {
+	g.mu.Lock()
+	ok := !g.stopped && g.powerState.DisplayState == winapi.DisplayStateOff
+	cpuCeiling := g.policy.EcoCPUCeilingPct
+	g.mu.Unlock()
+	return ok, cpuCeiling
 }
 
 func (g *Governor) hibernateIdleForegroundOnScreenOff() {
 	if paused, _ := g.IsPaused(); paused {
 		return
 	}
-	g.mu.Lock()
-	stillOff := g.powerState.DisplayState == winapi.DisplayStateOff
-	cpuCeiling := g.policy.EcoCPUCeilingPct
-	g.mu.Unlock()
+	stillOff, cpuCeiling := g.canScreenOffHibernate()
 	if !stillOff {
 		return
 	}
@@ -773,6 +948,10 @@ func (g *Governor) hibernateIdleForegroundOnScreenOff() {
 	if err != nil {
 		return
 	}
+	if okNow, _ := g.canScreenOffHibernate(); !okNow {
+		return
+	}
+
 	var dyedKeys []ProcKey
 	visited := make(map[ProcKey]struct{}, len(snap.ForegroundTree))
 	for _, k := range snap.ForegroundTree {
@@ -791,12 +970,23 @@ func (g *Governor) hibernateIdleForegroundOnScreenOff() {
 		if cpuCeiling > 0 && snap.HasCPUSample && p.CPUPercent >= cpuCeiling {
 			continue
 		}
+		if okNow, _ := g.canScreenOffHibernate(); !okNow {
+			if len(dyedKeys) > 0 {
+				g.ledger.RestoreSubtree(dyedKeys)
+			}
+			return
+		}
 		if !g.ledger.IsDyed(k) && g.ledger.ApplyBackgroundDye(k) {
 			dyedKeys = append(dyedKeys, k)
 		}
 	}
 	if len(dyedKeys) > 0 {
 		g.mu.Lock()
+		if g.stopped || g.powerState.DisplayState != winapi.DisplayStateOff {
+			g.mu.Unlock()
+			g.ledger.RestoreSubtree(dyedKeys)
+			return
+		}
 		g.screenHibernated = append(g.screenHibernated, dyedKeys...)
 		g.mu.Unlock()
 		g.activity.Add(ActivityEco, fmt.Sprintf("息屏前台节能 %d 个进程", len(dyedKeys)), "亮屏瞬间自动恢复")
@@ -867,108 +1057,10 @@ func (g *Governor) runAdaptiveDyeLoop() {
 			return
 
 		case newFgPID := <-g.focusCh:
-			snap, err := g.snapshotter.Capture(false)
-			if err != nil {
+			nextDue, hasPending, allowDye, ok := g.handleForegroundFocusEvent(newFgPID)
+			if !ok {
 				continue
 			}
-
-			g.mu.Lock()
-			blThrottleFg := g.policy.BlacklistThrottleForeground
-			g.mu.Unlock()
-
-			newTree := snap.ExpandAppTree(newFgPID)
-			if len(newTree) > 0 {
-				restorable := filterRestorableForeground(snap, newTree, blThrottleFg)
-				if restored := g.ledger.RestoreSubtree(restorable); restored > 0 {
-					if fgProc, ok := snap.Procs[newFgPID]; ok {
-						g.activity.Add(ActivityEco, fmt.Sprintf("恢复前台 %s", fgProc.Name),
-							fmt.Sprintf("整树恢复 %d 个进程", restored))
-					}
-				}
-				if blThrottleFg {
-					for _, k := range newTree {
-						if p, ok := snap.Procs[k.PID]; ok && p.IsBlacklisted && !g.ledger.IsDyed(k) {
-							g.ledger.ApplyBackgroundDye(k)
-						}
-					}
-				}
-			}
-			if g.extGuard != nil {
-				g.extGuard.EnforcePersistentCaps(snap)
-			}
-
-			newTreeSet := make(map[uint32]struct{}, len(newTree)+1)
-			newTreeSet[newFgPID] = struct{}{}
-			for _, k := range newTree {
-				newTreeSet[k.PID] = struct{}{}
-			}
-
-			now := time.Now()
-			grace := g.CurrentGraceDuration()
-			allowDye := g.isBatteryMode() || g.isACBackgroundEcoEnabled()
-			var immediateBlacklist []ProcKey
-			g.mu.Lock()
-			for _, prevMember := range g.lastFgTree {
-				if _, stillFg := newTreeSet[prevMember.PID]; !stillFg {
-					if p, ok := snap.Procs[prevMember.PID]; ok && p.IsBlacklisted {
-						immediateBlacklist = append(immediateBlacklist, prevMember)
-						continue
-					}
-					if allowDye {
-						if _, already := g.unfocusedSince[prevMember.PID]; !already {
-							g.unfocusedSince[prevMember.PID] = now
-						}
-					}
-				}
-			}
-			if g.lastFgPID != 0 {
-				if _, stillFg := newTreeSet[g.lastFgPID]; !stillFg {
-					if p, ok := snap.Procs[g.lastFgPID]; ok && p.IsBlacklisted {
-						immediateBlacklist = append(immediateBlacklist, p.Key)
-					} else if allowDye {
-						if _, already := g.unfocusedSince[g.lastFgPID]; !already {
-							g.unfocusedSince[g.lastFgPID] = now
-						}
-					}
-				}
-			}
-			if allowDye {
-				for pid := range newTreeSet {
-					delete(g.unfocusedSince, pid)
-				}
-			} else {
-				clear(g.unfocusedSince)
-			}
-			g.lastFgPID = newFgPID
-			g.lastFgTree = newTree
-			nextDue, hasPending := computeEarliestDue(g.unfocusedSince, now, grace)
-			g.mu.Unlock()
-
-			// Blacklisted processes that just lost focus are throttled immediately (0s grace, even on AC with AC eco off).
-			if len(immediateBlacklist) > 0 {
-				if paused, _ := g.IsPaused(); !paused {
-					seenBL := make(map[ProcKey]struct{}, len(immediateBlacklist))
-					dyedBL := 0
-					var blNames []string
-					for _, k := range immediateBlacklist {
-						if _, done := seenBL[k]; done || g.ledger.IsDyed(k) {
-							continue
-						}
-						seenBL[k] = struct{}{}
-						if g.ledger.ApplyBackgroundDye(k) {
-							dyedBL++
-							if p, ok := snap.Procs[k.PID]; ok {
-								blNames = appendUniqueName(blNames, p.Name)
-							}
-						}
-					}
-					if dyedBL > 0 {
-						g.activity.Add(ActivityRule, fmt.Sprintf("黑名单失焦立即节能 %d 个进程", dyedBL),
-							summarizeNames(blNames, dyedBL))
-					}
-				}
-			}
-
 			if allowDye && hasPending {
 				rearmTimer(nextDue)
 			} else if !allowDye {
@@ -999,6 +1091,126 @@ func (g *Governor) runAdaptiveDyeLoop() {
 			}
 		}
 	}
+}
+
+func (g *Governor) handleForegroundFocusEvent(newFgPID uint32) (nextDue time.Duration, hasPending bool, allowDye bool, ok bool) {
+	snap, err := g.snapshotter.Capture(false)
+	if err != nil {
+		return 0, false, false, false
+	}
+
+	g.mu.Lock()
+	blThrottleFg := g.policy.BlacklistThrottleForeground
+	g.mu.Unlock()
+
+	paused, _ := g.IsPaused()
+	newTree := snap.ExpandAppTree(newFgPID)
+	if len(newTree) > 0 {
+		restorable := filterRestorableForeground(snap, newTree, blThrottleFg)
+		if restored := g.ledger.RestoreSubtree(restorable); restored > 0 {
+			if fgProc, hasFg := snap.Procs[newFgPID]; hasFg {
+				g.activity.Add(ActivityEco, fmt.Sprintf("恢复前台 %s", fgProc.Name),
+					fmt.Sprintf("整树恢复 %d 个进程", restored))
+			}
+		}
+		if blThrottleFg && !paused {
+			for _, k := range newTree {
+				if p, hasP := snap.Procs[k.PID]; hasP && p.IsBlacklisted && !g.ledger.IsDyed(k) {
+					g.ledger.ApplyBackgroundDye(k)
+				}
+			}
+		}
+	}
+	if g.extGuard != nil {
+		g.extGuard.EnforcePersistentCaps(snap)
+	}
+
+	newTreeKeySet := make(map[ProcKey]struct{}, len(newTree)+1)
+	var newFgKey ProcKey
+	if fgP, hasFg := snap.Procs[newFgPID]; hasFg {
+		newFgKey = fgP.Key
+		newTreeKeySet[newFgKey] = struct{}{}
+	}
+	for _, k := range newTree {
+		newTreeKeySet[k] = struct{}{}
+	}
+
+	now := time.Now()
+	grace := g.CurrentGraceDuration()
+	allowDye = g.isBatteryMode() || g.isACBackgroundEcoEnabled()
+	var immediateBlacklist []ProcKey
+
+	g.mu.Lock()
+	for k := range g.unfocusedSince {
+		if _, alive := snap.AliveKeys[k]; !alive {
+			delete(g.unfocusedSince, k)
+		}
+	}
+	trackUnfocused := func(prevKey ProcKey) {
+		if prevKey.PID == 0 {
+			return
+		}
+		if _, stillFg := newTreeKeySet[prevKey]; stillFg {
+			return
+		}
+		p, alive := snap.Procs[prevKey.PID]
+		if !alive || p.Key != prevKey {
+			return
+		}
+		if p.IsBlacklisted {
+			immediateBlacklist = append(immediateBlacklist, prevKey)
+			return
+		}
+		if allowDye {
+			if _, already := g.unfocusedSince[prevKey]; !already {
+				g.unfocusedSince[prevKey] = now
+			}
+		}
+	}
+	for _, prevMember := range g.lastFgTree {
+		trackUnfocused(prevMember)
+	}
+	if g.lastFgKey.PID != 0 {
+		trackUnfocused(g.lastFgKey)
+	}
+
+	if allowDye {
+		for k := range newTreeKeySet {
+			delete(g.unfocusedSince, k)
+		}
+	} else {
+		clear(g.unfocusedSince)
+	}
+	g.lastFgPID = newFgPID
+	g.lastFgKey = newFgKey
+	g.lastFgTree = newTree
+	nextDue, hasPending = computeEarliestDue(g.unfocusedSince, now, grace)
+	g.mu.Unlock()
+
+	// Blacklisted processes that just lost focus are throttled immediately (0s grace, even on AC with AC eco off).
+	if len(immediateBlacklist) > 0 && !paused {
+		seenBL := make(map[ProcKey]struct{}, len(immediateBlacklist))
+		dyedBL := 0
+		var blNames []string
+		for _, k := range immediateBlacklist {
+			if _, done := seenBL[k]; done || g.ledger.IsDyed(k) {
+				continue
+			}
+			seenBL[k] = struct{}{}
+			if g.ledger.ApplyBackgroundDye(k) {
+				dyedBL++
+				if p, hasP := snap.Procs[k.PID]; hasP {
+					blNames = appendUniqueName(blNames, p.Name)
+				}
+			}
+		}
+		if dyedBL > 0 {
+			g.activity.Add(ActivityRule, fmt.Sprintf("黑名单失焦立即节能 %d 个进程", dyedBL),
+				summarizeNames(blNames, dyedBL))
+		}
+	}
+
+	return nextDue, hasPending, allowDye, true
 }
 
 func (g *Governor) enforceBlacklistSnapshot(snap *SystemSnapshot, throttleFg bool) (int, []string) {
@@ -1042,6 +1254,21 @@ func canDyeProcessByCPU(snap *SystemSnapshot, p *ProcEntry, cpuCeiling float64) 
 
 func (g *Governor) processPendingGraceQueue() time.Duration {
 	if paused, rem := g.IsPaused(); paused {
+		g.mu.Lock()
+		hasPending := len(g.unfocusedSince) > 0
+		g.mu.Unlock()
+		if hasPending {
+			if snap, err := g.snapshotter.Capture(false); err == nil {
+				g.ledger.PruneDead(snap.AliveKeys)
+				g.mu.Lock()
+				for k := range g.unfocusedSince {
+					if _, alive := snap.AliveKeys[k]; !alive {
+						delete(g.unfocusedSince, k)
+					}
+				}
+				g.mu.Unlock()
+			}
+		}
 		return rem
 	}
 
@@ -1075,18 +1302,24 @@ func (g *Governor) processPendingGraceQueue() time.Duration {
 	}
 
 	g.mu.Lock()
-	doBootSweep := !g.initialACSwept
-	if doBootSweep {
+	doBootSweep := false
+	if onBat {
+		if !g.initialBatSwept {
+			g.initialBatSwept = true
+			doBootSweep = true
+		}
+	} else if !g.initialACSwept {
 		g.initialACSwept = true
+		doBootSweep = true
 	}
 	g.mu.Unlock()
 
-	if onBat || doBootSweep {
+	if doBootSweep {
 		g.mu.Lock()
 		for _, p := range snap.Procs {
 			if p.ExemptReason == ExemptNone && canDyeProcessByCPU(snap, p, pol.EcoCPUCeilingPct) && !g.ledger.IsDyed(p.Key) {
-				if _, tracked := g.unfocusedSince[p.Key.PID]; !tracked {
-					g.unfocusedSince[p.Key.PID] = now.Add(-grace)
+				if _, tracked := g.unfocusedSince[p.Key]; !tracked {
+					g.unfocusedSince[p.Key] = now.Add(-grace)
 				}
 			}
 		}
@@ -1095,11 +1328,11 @@ func (g *Governor) processPendingGraceQueue() time.Duration {
 
 	var shortestRemaining time.Duration
 	g.mu.Lock()
-	var duePIDs []uint32
-	for pid, since := range g.unfocusedSince {
-		p, alive := snap.Procs[pid]
-		if !alive || p.ExemptReason != ExemptNone {
-			delete(g.unfocusedSince, pid)
+	var dueKeys []ProcKey
+	for key, since := range g.unfocusedSince {
+		p, alive := snap.Procs[key.PID]
+		if !alive || p.Key != key || p.ExemptReason != ExemptNone {
+			delete(g.unfocusedSince, key)
 			continue
 		}
 		elapsed := now.Sub(since)
@@ -1110,26 +1343,26 @@ func (g *Governor) processPendingGraceQueue() time.Duration {
 			}
 			continue
 		}
-		delete(g.unfocusedSince, pid)
-		duePIDs = append(duePIDs, pid)
+		delete(g.unfocusedSince, key)
+		dueKeys = append(dueKeys, key)
 	}
 	g.mu.Unlock()
 
 	// Deduplicated tree expansion: eliminates O(N^2) duplicate OpenProcess/SetProcessInformation storms
 	// when multi-process trees (e.g. Chrome/Electron) have dozens of PIDs maturing simultaneously.
-	visited := make(map[ProcKey]struct{}, len(duePIDs)*2)
+	visited := make(map[ProcKey]struct{}, len(dueKeys)*2)
 	dyedNow := 0
 	var dyedNames []string
 
-	for _, pid := range duePIDs {
-		p, ok := snap.Procs[pid]
-		if !ok || p.ExemptReason != ExemptNone {
+	for _, key := range dueKeys {
+		p, ok := snap.Procs[key.PID]
+		if !ok || p.Key != key || p.ExemptReason != ExemptNone {
 			continue
 		}
 		if !canDyeProcessByCPU(snap, p, pol.EcoCPUCeilingPct) {
 			continue
 		}
-		for _, member := range snap.ExpandAppTree(pid) {
+		for _, member := range snap.ExpandAppTree(key.PID) {
 			if _, seen := visited[member]; seen {
 				continue
 			}
@@ -1138,7 +1371,7 @@ func (g *Governor) processPendingGraceQueue() time.Duration {
 				continue
 			}
 			mp, ok := snap.Procs[member.PID]
-			if !ok || mp.ExemptReason != ExemptNone {
+			if !ok || mp.Key != member || mp.ExemptReason != ExemptNone {
 				continue
 			}
 			if !canDyeProcessByCPU(snap, mp, pol.EcoCPUCeilingPct) {
@@ -1201,7 +1434,12 @@ func (g *Governor) runHouseKeepingSweep() {
 	var newlyQueued bool
 
 	g.mu.Lock()
-	pendingCopy := make(map[uint32]time.Time, len(g.unfocusedSince))
+	for k := range g.unfocusedSince {
+		if _, alive := snap.AliveKeys[k]; !alive {
+			delete(g.unfocusedSince, k)
+		}
+	}
+	pendingCopy := make(map[ProcKey]time.Time, len(g.unfocusedSince))
 	for k, v := range g.unfocusedSince {
 		pendingCopy[k] = v
 	}
@@ -1218,7 +1456,7 @@ func (g *Governor) runHouseKeepingSweep() {
 			continue
 		}
 		// Respect any active unexpired focus-loss grace entry.
-		if since, tracked := pendingCopy[p.Key.PID]; tracked && now.Sub(since) < grace {
+		if since, tracked := pendingCopy[p.Key]; tracked && now.Sub(since) < grace {
 			continue
 		}
 
@@ -1226,8 +1464,8 @@ func (g *Governor) runHouseKeepingSweep() {
 		age := processAgeFromFiletime(p.Key.CreateTime, now)
 		if age > 0 && age < grace {
 			g.mu.Lock()
-			if _, tracked := g.unfocusedSince[p.Key.PID]; !tracked {
-				g.unfocusedSince[p.Key.PID] = now
+			if _, tracked := g.unfocusedSince[p.Key]; !tracked {
+				g.unfocusedSince[p.Key] = now
 				newlyQueued = true
 			}
 			g.mu.Unlock()
@@ -1273,15 +1511,52 @@ func (g *Governor) runHouseKeepingSweep() {
 	}
 }
 
+func (g *Governor) getLowMemOps() lowMemWatcherOps {
+	if g.lowMemOps != nil {
+		return *g.lowMemOps
+	}
+	return lowMemWatcherOps{
+		createLowMemNotif: winapi.CreateLowMemoryNotification,
+		closeHandle:       winapi.CloseHandle,
+		waitTwoHandles:    winapi.WaitForTwoHandles,
+		waitHandleTimeout: winapi.WaitHandleTimeout,
+		isFullscreen:      winapi.IsForegroundFullscreenApp,
+		reap:              g.reaper.Reap,
+		queryGlobalMemory: winapi.QueryGlobalMemoryStatus,
+	}
+}
+
+func (g *Governor) waitLowMemSleep(d time.Duration) bool {
+	if d <= 0 {
+		select {
+		case <-g.stopCh:
+			return true
+		default:
+			return false
+		}
+	}
+	tm := time.NewTimer(d)
+	defer tm.Stop()
+	select {
+	case <-g.stopCh:
+		return true
+	case <-g.lowMemWakeCh:
+		return false
+	case <-tm.C:
+		return false
+	}
+}
+
 func (g *Governor) runLowMemoryWatcher() {
 	defer g.wg.Done()
 
-	hLowMem, err := winapi.CreateLowMemoryNotification()
+	ops := g.getLowMemOps()
+	hLowMem, err := ops.createLowMemNotif()
 	if err != nil || hLowMem == 0 {
 		g.logf("[LowMem] Warning: CreateMemoryResourceNotification failed: %v", err)
 		return
 	}
-	defer winapi.CloseHandle(hLowMem)
+	defer ops.closeHandle(hLowMem)
 
 	for {
 		select {
@@ -1290,9 +1565,31 @@ func (g *Governor) runLowMemoryWatcher() {
 		default:
 		}
 
+		// Do not poll the level-triggered hLowMem handle while paused or during cooldown;
+		// waiting on hLowMem while OS memory stays low would return immediately and spin CPU.
+		if paused, pauseRem := g.IsPaused(); paused {
+			if g.waitLowMemSleep(pauseRem) {
+				return
+			}
+			continue
+		}
+
+		g.mu.Lock()
+		lastAuto := g.lastAutoReap
+		g.mu.Unlock()
+		if !lastAuto.IsZero() {
+			sinceLast := time.Since(lastAuto)
+			if sinceLast < autoLowMemCooldown {
+				if g.waitLowMemSleep(autoLowMemCooldown - sinceLast) {
+					return
+				}
+				continue
+			}
+		}
+
 		var waitRes uint32
 		if g.lowMemStopEvt != 0 {
-			waitRes = winapi.WaitForTwoHandles(g.lowMemStopEvt, hLowMem, 10000)
+			waitRes = ops.waitTwoHandles(g.lowMemStopEvt, hLowMem, 10000)
 			if waitRes == winapi.WaitObject0 {
 				return
 			}
@@ -1300,7 +1597,7 @@ func (g *Governor) runLowMemoryWatcher() {
 				continue
 			}
 		} else {
-			waitRes = winapi.WaitHandleTimeout(hLowMem, 2500)
+			waitRes = ops.waitHandleTimeout(hLowMem, 2500)
 			if waitRes != winapi.WaitObject0 {
 				continue
 			}
@@ -1311,14 +1608,14 @@ func (g *Governor) runLowMemoryWatcher() {
 		}
 
 		g.mu.Lock()
-		sinceLast := time.Since(g.lastAutoReap)
+		lastAuto = g.lastAutoReap
 		onBat := g.powerState.OnBattery || g.powerState.BatterySaverOn
 		autoWSL := g.policy.AutoCleanWSL
 		wslThresh := g.policy.WSLThresholdMB
 		dcPct := g.policy.DCConservativeAvailPct
 		g.mu.Unlock()
 
-		if sinceLast < autoLowMemCooldown {
+		if !lastAuto.IsZero() && time.Since(lastAuto) < autoLowMemCooldown {
 			continue
 		}
 
@@ -1327,11 +1624,11 @@ func (g *Governor) runLowMemoryWatcher() {
 		g.mu.Unlock()
 
 		trigger := TriggerAutoLowMem
-		if winapi.IsForegroundFullscreenApp() {
+		if ops.isFullscreen() {
 			trigger = TriggerGameStandbyGuard
 		}
 
-		if rep, err := g.reaper.Reap(trigger, onBat); err == nil && rep != nil {
+		if rep, err := ops.reap(trigger, onBat); err == nil && rep != nil {
 			g.recordReport(rep)
 			g.logf("[AutoReap] %s -> used %d%%->%d%% (freed %.0f MB, free+zero %+.0f MB) in %.1f ms",
 				trigger.String(), rep.MemLoadBefore, rep.MemLoadAfter, rep.FreedUsedMB, rep.FreedFreeZeroMB,
@@ -1342,7 +1639,7 @@ func (g *Governor) runLowMemoryWatcher() {
 			if trigger == TriggerAutoLowMem && autoWSL && g.extGuard != nil {
 				allowWSL := !onBat
 				if onBat && rep.AvailBeforeMB > 0 {
-					if ms, errMS := winapi.QueryGlobalMemoryStatus(); errMS == nil && ms.TotalPhys > 0 {
+					if ms, errMS := ops.queryGlobalMemory(); errMS == nil && ms.TotalPhys > 0 {
 						availPct := float64(ms.AvailPhys) * 100.0 / float64(ms.TotalPhys)
 						allowWSL = availPct < dcPct
 					}
@@ -1384,7 +1681,7 @@ func (g *Governor) CurrentGraceDuration() time.Duration {
 	return time.Duration(pol.ACGraceSeconds * float64(time.Second))
 }
 
-func computeEarliestDue(unfocusedSince map[uint32]time.Time, now time.Time, grace time.Duration) (time.Duration, bool) {
+func computeEarliestDue(unfocusedSince map[ProcKey]time.Time, now time.Time, grace time.Duration) (time.Duration, bool) {
 	if len(unfocusedSince) == 0 {
 		return 0, false
 	}
@@ -1407,6 +1704,7 @@ func computeEarliestDue(unfocusedSince map[uint32]time.Time, now time.Time, grac
 //   - Fast cadence (TrayRefreshSeconds, 1-30s): microsecond GlobalMemoryStatusEx tray sync + threshold check.
 //   - Slow cadence (10s AC / 20s DC) + HouseKeeping cadence: power reconcile, Job Object caps, ISLC/interval clean,
 //     and periodic background process HouseKeeping sweep.
+//
 // Skips all work while the display is off for zero-wakeup battery discipline.
 func (g *Governor) runPeriodicMaintenanceLoop() {
 	defer g.wg.Done()

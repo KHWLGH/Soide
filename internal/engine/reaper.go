@@ -116,25 +116,45 @@ const (
 	pageSizeBytes             = 4096.0
 )
 
+type reaperWinAPIOps struct {
+	openVerified      func(pid uint32, createTime int64) (uintptr, error)
+	closeHandle       func(h uintptr)
+	emptyWS           func(h uintptr) error
+	softTrimWS        func(h uintptr, targetMaxBytes uintptr) error
+	getForegroundPID  func() uint32
+	queryGlobalMem    func() (winapi.MemoryStatusEx, error)
+	queryMemList      func() (winapi.SystemMemoryListInformation, error)
+	execMemList       func(cmd uint32) error
+	trimSysFileCache  func() error
+	flushModFileCache func() (int, error)
+	flushRegCache     func() error
+	combinePages      func() (uintptr, error)
+}
+
 type Reaper struct {
 	snapshotter *Snapshotter
 	ledger      *Ledger
 
 	cfgMu             sync.RWMutex
+	extGuard          *ExtGuard
 	dcConservativePct float64
 	acBackgroundEco   bool
 	ecoCPUCeilingPct  float64
 	areas             config.CleanAreas
 	onCombineDone     func(combinedMB float64)
 
-	reboundMu sync.Mutex
-	backoff   map[ProcKey]backoffState
-	reaping   atomic.Bool
-	combining atomic.Bool
+	reboundMu     sync.Mutex
+	backoff       map[ProcKey]backoffState
+	reaping       atomic.Bool
+	combining     atomic.Bool
+	postCleanMu   sync.Mutex
+	postCleanDone chan struct{}
 
 	timerMu       sync.Mutex
 	closed        bool
 	reboundTimers []*time.Timer
+
+	winOps *reaperWinAPIOps
 }
 
 func NewReaper(snapshotter *Snapshotter, ledger *Ledger) *Reaper {
@@ -147,6 +167,32 @@ func NewReaper(snapshotter *Snapshotter, ledger *Ledger) *Reaper {
 		areas:             config.DefaultCleanAreas(),
 		backoff:           make(map[ProcKey]backoffState, 64),
 	}
+}
+
+func (r *Reaper) ops() reaperWinAPIOps {
+	if r.winOps != nil {
+		return *r.winOps
+	}
+	return reaperWinAPIOps{
+		openVerified:      winapi.OpenVerifiedProcess,
+		closeHandle:       winapi.CloseHandle,
+		emptyWS:           winapi.EmptyProcessWorkingSet,
+		softTrimWS:        winapi.SoftTrimProcessWorkingSet,
+		getForegroundPID:  winapi.GetForegroundPID,
+		queryGlobalMem:    winapi.QueryGlobalMemoryStatus,
+		queryMemList:      winapi.QueryMemoryListInfo,
+		execMemList:       winapi.ExecMemoryListCommand,
+		trimSysFileCache:  winapi.TrimSystemFileCache,
+		flushModFileCache: winapi.FlushModifiedFileCache,
+		flushRegCache:     winapi.FlushRegistryCache,
+		combinePages:      winapi.CombineIdenticalPhysicalPages,
+	}
+}
+
+func (r *Reaper) SetExtGuard(extGuard *ExtGuard) {
+	r.cfgMu.Lock()
+	r.extGuard = extGuard
+	r.cfgMu.Unlock()
 }
 
 func (r *Reaper) SetACBackgroundEco(enabled bool) {
@@ -225,9 +271,10 @@ func (r *Reaper) ReapAreas(trigger ReapTrigger, onBattery bool, overrideAreas *c
 	}
 	defer r.reaping.Store(false)
 
+	ops := r.ops()
 	tStart := time.Now()
-	memBefore, _ := winapi.QueryGlobalMemoryStatus()
-	listBefore, _ := winapi.QueryMemoryListInfo()
+	memBefore, _ := ops.queryGlobalMem()
+	listBefore, _ := ops.queryMemList()
 
 	usedBefore := float64(0)
 	if memBefore.TotalPhys >= memBefore.AvailPhys {
@@ -249,14 +296,14 @@ func (r *Reaper) ReapAreas(trigger ReapTrigger, onBattery bool, overrideAreas *c
 	// Ultra-fast Standby-only guard paths
 	if trigger == TriggerGameStandbyGuard {
 		tPurge := time.Now()
-		_ = winapi.ExecMemoryListCommand(winapi.MemoryPurgeLowPriorityStandbyList)
+		_ = ops.execMemList(winapi.MemoryPurgeLowPriorityStandbyList)
 		report.PurgeElapsed = time.Since(tPurge)
 		r.populateAfterMetrics(report, tStart)
 		return report, nil
 	}
 	if trigger == TriggerISLCStandby {
 		tPurge := time.Now()
-		if winapi.ExecMemoryListCommand(winapi.MemoryPurgeStandbyList) == nil {
+		if ops.execMemList(winapi.MemoryPurgeStandbyList) == nil {
 			report.StandbyAllPurged = true
 		}
 		report.PurgeElapsed = time.Since(tPurge)
@@ -269,6 +316,7 @@ func (r *Reaper) ReapAreas(trigger ReapTrigger, onBattery bool, overrideAreas *c
 	isAuto := trigger == TriggerAutoLowMem || trigger == TriggerAutoThreshold || trigger == TriggerAutoInterval
 
 	r.cfgMu.RLock()
+	extGuard := r.extGuard
 	dcFloorRatio := r.dcConservativePct / 100.0
 	acEco := r.acBackgroundEco
 	ecoCPUCeiling := r.ecoCPUCeilingPct
@@ -336,6 +384,8 @@ func (r *Reaper) ReapAreas(trigger ReapTrigger, onBattery bool, overrideAreas *c
 		}
 
 		if len(candidates) > 0 {
+			blThrottleFg := r.snapshotter.BlacklistThrottleForeground()
+			skippedFg := make([]atomic.Bool, len(candidates))
 			var fullCnt, softCnt atomic.Int32
 			var wg sync.WaitGroup
 			workIdx := atomic.Int32{}
@@ -356,29 +406,63 @@ func (r *Reaper) ReapAreas(trigger ReapTrigger, onBattery bool, overrideAreas *c
 							return
 						}
 						cand := candidates[idx]
-						h, errOpen := winapi.OpenVerifiedProcess(cand.entry.Key.PID, cand.entry.Key.CreateTime)
+						if r.isCandidateForeground(ops, snap, cand.entry, blThrottleFg) {
+							skippedFg[idx].Store(true)
+							continue
+						}
+
+						h, errOpen := ops.openVerified(cand.entry.Key.PID, cand.entry.Key.CreateTime)
 						if errOpen != nil || h == 0 {
 							continue
 						}
+						if r.isCandidateForeground(ops, snap, cand.entry, blThrottleFg) {
+							skippedFg[idx].Store(true)
+							ops.closeHandle(h)
+							continue
+						}
+
 						shouldDye := cand.entry.IsBlacklisted ||
 							(allowBackgroundDye && (ecoCPUCeiling <= 0 || !snap.HasCPUSample || cand.entry.CPUPercent < ecoCPUCeiling))
+						dyedHere := false
 						if shouldDye && !r.ledger.IsDyed(cand.entry.Key) {
-							r.ledger.ApplyBackgroundDyeWithHandle(cand.entry.Key, h)
+							dyedHere = r.ledger.ApplyBackgroundDyeWithHandle(cand.entry.Key, h)
+						}
+
+						if r.isCandidateForeground(ops, snap, cand.entry, blThrottleFg) {
+							skippedFg[idx].Store(true)
+							ops.closeHandle(h)
+							if dyedHere {
+								r.ledger.RestoreProcess(cand.entry.Key)
+							}
+							continue
 						}
 
 						if !skipWSStripForBattery {
+							capMB := 0
+							if extGuard != nil {
+								capMB = extGuard.ActiveCapMB(cand.entry.Key)
+							}
 							if cand.softOnly {
-								target := cand.entry.WorkingSet * 50 / 100
-								if winapi.SoftTrimProcessWorkingSet(h, target) == nil {
-									softCnt.Add(1)
+								if capMB > 0 {
+									// Never call SoftTrimProcessWorkingSet on ExtGuard-capped processes:
+									// SoftWorkingSetFlags clears QUOTA_LIMITS_HARDWS_MAX_ENABLE, whereas
+									// EmptyProcessWorkingSet trims pages without altering quota flags.
+									if ops.emptyWS(h) == nil {
+										softCnt.Add(1)
+									}
+								} else {
+									target := cand.entry.WorkingSet * 50 / 100
+									if ops.softTrimWS(h, target) == nil {
+										softCnt.Add(1)
+									}
 								}
 							} else {
-								if winapi.EmptyProcessWorkingSet(h) == nil {
+								if ops.emptyWS(h) == nil {
 									fullCnt.Add(1)
 								}
 							}
 						}
-						winapi.CloseHandle(h)
+						ops.closeHandle(h)
 					}
 				}()
 			}
@@ -388,11 +472,13 @@ func (r *Reaper) ReapAreas(trigger ReapTrigger, onBattery bool, overrideAreas *c
 			report.StrippedSoftCount = int(softCnt.Load())
 
 			if !skipWSStripForBattery {
-				limit := len(candidates)
-				if limit > 64 {
-					limit = 64
-				}
-				for _, c := range candidates[:limit] {
+				for idx, c := range candidates {
+					if len(reboundWatch) >= 64 {
+						break
+					}
+					if skippedFg[idx].Load() {
+						continue
+					}
 					reboundWatch[c.entry.Key] = reboundRecord{
 						preWS:     c.entry.PrivateWSBytes,
 						preFaults: c.entry.PageFaults,
@@ -408,48 +494,48 @@ func (r *Reaper) ReapAreas(trigger ReapTrigger, onBattery bool, overrideAreas *c
 
 	// 2a. Kernel-wide MemoryEmptyWorkingSets (reclaims Session 0 services & system WS)
 	if areas.SystemWorkingSet && !skipWSStripForBattery {
-		if winapi.ExecMemoryListCommand(winapi.MemoryEmptyWorkingSets) == nil {
+		if ops.execMemList(winapi.MemoryEmptyWorkingSets) == nil {
 			report.SystemWSTrimmed = true
 		}
 	}
 
 	// 2b. System File Cache working set trim
 	if areas.SystemFileCache && !skipWSStripForBattery {
-		if winapi.TrimSystemFileCache() == nil {
+		if ops.trimSysFileCache() == nil {
 			report.FileCacheTrimmed = true
 		}
 	}
 
 	// 2c. Modified File Cache volume flush (Mem Reduct v3.5.2+: FlushFileBuffers on local fixed volumes)
 	if areas.ModifiedFileCache && (!onBattery || isDeep || isSingle) {
-		if flushed, errFlush := winapi.FlushModifiedFileCache(); errFlush == nil && flushed > 0 {
+		if flushed, errFlush := ops.flushModFileCache(); errFlush == nil && flushed > 0 {
 			report.ModifiedFileCacheFlushed = true
 		}
 	}
 
 	// 2d. Modified Page List flush (writes dirty emptied WS pages out so they become reclaimable Standby/Free)
 	if areas.ModifiedList && (!onBattery || isDeep || isSingle) {
-		if winapi.ExecMemoryListCommand(winapi.MemoryFlushModifiedList) == nil {
+		if ops.execMemList(winapi.MemoryFlushModifiedList) == nil {
 			report.ModifiedFlushed = true
 		}
 	}
 
 	// 2e. Standby List purge (Full P0-P7 vs Low-Priority P0/P1)
 	if areas.StandbyAll {
-		if winapi.ExecMemoryListCommand(winapi.MemoryPurgeStandbyList) == nil {
+		if ops.execMemList(winapi.MemoryPurgeStandbyList) == nil {
 			report.StandbyAllPurged = true
 		}
 	} else if areas.StandbyLow {
-		_ = winapi.ExecMemoryListCommand(winapi.MemoryPurgeLowPriorityStandbyList)
+		_ = ops.execMemList(winapi.MemoryPurgeLowPriorityStandbyList)
 	}
 
 	// 2f. Deep Clean and Single-Area runs execute Registry Cache + Page Combine synchronously for complete readout
 	if isDeep || isSingle {
 		if areas.RegistryCache {
-			_ = winapi.FlushRegistryCache()
+			_ = ops.flushRegCache()
 		}
 		if areas.CombinePages {
-			if pagesCombined, errComb := winapi.CombineIdenticalPhysicalPages(); errComb == nil && pagesCombined > 0 {
+			if pagesCombined, errComb := ops.combinePages(); errComb == nil && pagesCombined > 0 {
 				report.CombinedMB = float64(pagesCombined) * pageSizeBytes / (1024 * 1024)
 			}
 		}
@@ -470,26 +556,72 @@ func (r *Reaper) ReapAreas(trigger ReapTrigger, onBattery bool, overrideAreas *c
 	return report, nil
 }
 
+func (r *Reaper) isCandidateForeground(ops reaperWinAPIOps, snap *SystemSnapshot, cand *ProcEntry, blThrottleFg bool) bool {
+	if cand == nil {
+		return false
+	}
+	if cand.IsBlacklisted && blThrottleFg {
+		return false
+	}
+	liveFgPID := ops.getForegroundPID()
+	if liveFgPID == 0 {
+		return false
+	}
+	if cand.Key.PID == liveFgPID {
+		return true
+	}
+	if snap != nil && liveFgPID != snap.ForegroundPID {
+		for _, k := range snap.ExpandAppTree(liveFgPID) {
+			if k == cand.Key {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func (r *Reaper) launchAsyncPostClean(doRegistry, doCombine bool) {
-	if !r.combining.CompareAndSwap(false, true) {
+	r.timerMu.Lock()
+	isClosed := r.closed
+	r.timerMu.Unlock()
+	if isClosed {
 		return
 	}
+
+	r.postCleanMu.Lock()
+	if !r.combining.CompareAndSwap(false, true) {
+		r.postCleanMu.Unlock()
+		return
+	}
+	done := make(chan struct{})
+	r.postCleanDone = done
+	r.postCleanMu.Unlock()
+
+	ops := r.ops()
 	go func() {
-		defer r.combining.Store(false)
-		defer func() { _ = recover() }()
+		defer func() {
+			_ = recover()
+			r.postCleanMu.Lock()
+			if r.postCleanDone == done {
+				r.postCleanDone = nil
+			}
+			r.postCleanMu.Unlock()
+			close(done)
+			r.combining.Store(false)
+		}()
 
 		r.timerMu.Lock()
-		isClosed := r.closed
+		closedNow := r.closed
 		r.timerMu.Unlock()
-		if isClosed {
+		if closedNow {
 			return
 		}
 
 		if doRegistry {
-			_ = winapi.FlushRegistryCache()
+			_ = ops.flushRegCache()
 		}
 		if doCombine {
-			pagesCombined, errComb := winapi.CombineIdenticalPhysicalPages()
+			pagesCombined, errComb := ops.combinePages()
 			if errComb == nil && pagesCombined > 0 {
 				mb := float64(pagesCombined) * pageSizeBytes / (1024 * 1024)
 				r.cfgMu.RLock()
@@ -501,6 +633,30 @@ func (r *Reaper) launchAsyncPostClean(doRegistry, doCombine bool) {
 			}
 		}
 	}()
+}
+
+// WaitAsyncPostClean waits up to timeout for any in-flight async post-clean
+// (Registry flush / Page Combine) to finish, or returns immediately if idle.
+func (r *Reaper) WaitAsyncPostClean(timeout time.Duration) {
+	r.postCleanMu.Lock()
+	done := r.postCleanDone
+	r.postCleanMu.Unlock()
+	if done == nil {
+		return
+	}
+	if timeout <= 0 {
+		select {
+		case <-done:
+		default:
+		}
+		return
+	}
+	tm := time.NewTimer(timeout)
+	defer tm.Stop()
+	select {
+	case <-done:
+	case <-tm.C:
+	}
 }
 
 func (r *Reaper) scheduleReboundCheck(watched map[ProcKey]reboundRecord) {
@@ -532,8 +688,9 @@ func (r *Reaper) scheduleReboundCheck(watched map[ProcKey]reboundRecord) {
 }
 
 func (r *Reaper) populateAfterMetrics(report *ReapReport, tStart time.Time) {
-	memAfter, _ := winapi.QueryGlobalMemoryStatus()
-	listAfter, _ := winapi.QueryMemoryListInfo()
+	ops := r.ops()
+	memAfter, _ := ops.queryGlobalMem()
+	listAfter, _ := ops.queryMemList()
 
 	usedAfter := float64(0)
 	if memAfter.TotalPhys >= memAfter.AvailPhys {
