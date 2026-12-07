@@ -1,4 +1,5 @@
 # Compiled binaries & build intermediates
+dist/
 *.exe
 *.dll
 *.so

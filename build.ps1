@@ -128,11 +128,17 @@ if (-not $Console) {
     $ldflags += " -H=windowsgui"
 }
 
+$distDir = ".\dist"
+if (-not (Test-Path $distDir)) {
+    New-Item -ItemType Directory -Force -Path $distDir | Out-Null
+}
+$outExe = Join-Path $distDir "veilmem.exe"
+
 Write-Host "[VeilMem] Building Windows x64 Native D3D11/Mica binary (CGO_ENABLED=0)..." -ForegroundColor Cyan
-go build -buildvcs=false -trimpath -ldflags="$ldflags" -o veilmem.exe ./cmd/veilmem
+go build -buildvcs=false -trimpath -ldflags="$ldflags" -o $outExe ./cmd/veilmem
 if ($LASTEXITCODE -ne 0) {
     throw "go build failed with exit code $LASTEXITCODE"
 }
 
-$sizeMB = [math]::Round((Get-Item .\veilmem.exe).Length / 1MB, 2)
-Write-Host "[VeilMem] Done -> veilmem.exe ($sizeMB MB, embedded icon + manifest + version info)" -ForegroundColor Green
+$sizeMB = [math]::Round((Get-Item $outExe).Length / 1MB, 2)
+Write-Host "[VeilMem] Done -> dist\veilmem.exe ($sizeMB MB, embedded icon + manifest + version info)" -ForegroundColor Green

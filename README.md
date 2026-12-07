@@ -5,23 +5,23 @@
 ## 一键编译与启动
 
 ```powershell
-# 1. 编译单文件 veilmem.exe（自动内嵌图标、版本信息、管理员与 PerMonitorV2 清单）
+# 1. 编译单文件 dist\veilmem.exe（自动内嵌图标、版本信息、管理员与 PerMonitorV2 清单）
 powershell -ExecutionPolicy Bypass -File .\build.ps1
 # 或直接用 Go 编译（仓库已包含预编译 .syso 资源与 go.sum，无需任何额外工具）：
-go build -trimpath -ldflags="-s -w -H=windowsgui" -o veilmem.exe ./cmd/veilmem
+go build -trimpath -ldflags="-s -w -H=windowsgui" -o dist\veilmem.exe ./cmd/veilmem
 
 # 2. 启动云母原生控制台与 48x48 SDF 抗锯齿数字托盘
-.\veilmem.exe
+.\dist\veilmem.exe
 
 # 3. 静默驻留托盘启动（不创建 D3D11 窗口；开机 COM 自启默认使用此参数）
-.\veilmem.exe -minimized
+.\dist\veilmem.exe -minimized
 
-# 4. 终端命令行单次清理基准（自动挂载并重绑父终端标准流；加 -deep 可执行全 7 项深度清理）
-.\veilmem.exe -once
-.\veilmem.exe -once -deep
+# 4. 终端命令行单次清理基准（自动挂载并重绑父终端标准流；加 -deep 可执行全 9 项深度清理）
+.\dist\veilmem.exe -once
+.\dist\veilmem.exe -once -deep
 
 # 5. 无界面后台守护模式（Enter 手动收割，Ctrl+C 无损回滚退出）
-.\veilmem.exe -headless
+.\dist\veilmem.exe -headless
 ```
 
 ## 核心特性与稳定性保障

@@ -308,7 +308,7 @@ func TestShellViewsRenderAcrossAllTabs(t *testing.T) {
 					t.Fatalf("settings tab missing expected sections/controls at %v", size)
 				}
 			case 5:
-				if !tt.HasText("复制环境信息") || !tt.HasText("运行环境") || !tt.HasText("安全与设计原则") || !tt.HasText("常用启动参数") || !tt.HasText("开源组件致谢") {
+				if !tt.HasText("复制信息") || !tt.HasText("版本与架构") || !tt.HasText("打开目录") || !tt.HasText("查看日志") || !tt.HasText("开源致谢") {
 					t.Fatalf("about tab missing expected sections at %v", size)
 				}
 			}
