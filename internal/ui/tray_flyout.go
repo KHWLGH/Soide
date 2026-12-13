@@ -345,7 +345,7 @@ func (s *Shell) renderTrayFlyout(c *ui.Context) {
 	root.Children(func() {
 		// Header: Brand + Crisp Power Pill (zero truncation) + Open Main Window
 		ui.Row(c).AlignItems(ui.Center).Gap(7).Children(func() {
-			ui.Icon(c, icoBrand).Size(18, 18).TextColor(t.Accent)
+			renderBrandIcon(c, 20, 5)
 			ui.Text(c, "Soide").FontSize(14).Bold().SingleLine()
 
 			if paused {

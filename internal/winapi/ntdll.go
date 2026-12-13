@@ -61,6 +61,7 @@ var (
 	procTranslateMessage           = modUser32.NewProc("TranslateMessage")
 	procDispatchMessageW           = modUser32.NewProc("DispatchMessageW")
 	procPostThreadMessageW         = modUser32.NewProc("PostThreadMessageW")
+	procMessageBoxW                = modUser32.NewProc("MessageBoxW")
 	procGetCurrentThreadId         = modKernel32.NewProc("GetCurrentThreadId")
 	procShellExecuteW              = modShell32.NewProc("ShellExecuteW")
 	procSHQueryUserNotification    = modShell32.NewProc("SHQueryUserNotificationState")
@@ -162,6 +163,11 @@ const (
 	fileShareReadWrite uint32  = 0x00000001 | 0x00000002
 	openExisting       uint32  = 3
 	invalidHandleValue uintptr = ^uintptr(0)
+
+	// MessageBoxW flags for fatal GUI startup notices
+	mbOK          uintptr = 0x00000000
+	mbIconWarning uintptr = 0x00000030
+	mbTopMost     uintptr = 0x00040000
 )
 
 // UnicodeString matches Windows x64 UNICODE_STRING (16 bytes).
@@ -415,6 +421,24 @@ func WaitForPIDExit(pid uint32, timeoutMs uint32) {
 	}
 	defer CloseHandle(h)
 	_, _, _ = procWaitForSingleObject.Call(h, uintptr(timeoutMs))
+}
+
+// ShowWarningMessageBox displays a native Windows warning dialog for fatal GUI startup errors
+// (such as launching the GUI while a -headless daemon already holds the single-instance mutex).
+func ShowWarningMessageBox(title, text string) {
+	tPtr, errT := syscall.UTF16PtrFromString(title)
+	mPtr, errM := syscall.UTF16PtrFromString(text)
+	if errT != nil || errM != nil {
+		return
+	}
+	_, _, _ = procMessageBoxW.Call(
+		0,
+		uintptr(unsafe.Pointer(mPtr)),
+		uintptr(unsafe.Pointer(tPtr)),
+		mbOK|mbIconWarning|mbTopMost,
+	)
+	runtime.KeepAlive(tPtr)
+	runtime.KeepAlive(mPtr)
 }
 
 func OpenFolderInExplorer(dirPath string) error {

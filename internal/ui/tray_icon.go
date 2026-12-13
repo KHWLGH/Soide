@@ -5,11 +5,11 @@ package ui
 import (
 	"bytes"
 	"fmt"
-	"image"
 	"image/color"
 	"image/png"
-	"math"
 	"sync"
+
+	"soide/resources"
 
 	"github.com/egoist/mygo/ui"
 )
@@ -23,10 +23,8 @@ type iconCacheKey struct {
 }
 
 var (
-	iconCacheMu  sync.Mutex
-	iconCache    = make(map[iconCacheKey][]byte, 32)
-	appIconOnce  sync.Once
-	appIconBytes []byte
+	iconCacheMu sync.Mutex
+	iconCache   = make(map[iconCacheKey][]byte, 32)
 )
 
 // Smooth geometric vector paths for digits 0..9 in a 16x24 cell (clean sans-serif proportions).
@@ -164,98 +162,8 @@ func RenderDynamicTrayPNGWithThresholds(darkBar bool, memLoadPct int, onBattery 
 	return out
 }
 
-// RenderAppIconPNG returns a cached 64x64 anti-aliased brand icon PNG for the main window & taskbar.
+// RenderAppIconPNG returns the embedded high-resolution Soide brand icon PNG
+// for the main window, taskbar, and desktop notifications.
 func RenderAppIconPNG() []byte {
-	appIconOnce.Do(func() {
-		const sz = 64
-		img := image.NewNRGBA(image.Rect(0, 0, sz, sz))
-
-		topCol := color.NRGBA{R: 30, G: 64, B: 175, A: 255}
-		botCol := color.NRGBA{R: 14, G: 165, B: 233, A: 255}
-		borderCol := color.NRGBA{R: 186, G: 230, B: 253, A: 215}
-		glyphCol := color.NRGBA{R: 248, G: 250, B: 252, A: 255}
-
-		for y := 0; y < sz; y++ {
-			for x := 0; x < sz; x++ {
-				fx, fy := float64(x)+0.5, float64(y)+0.5
-				dOuter := sdfRoundedBox(fx-32.0, fy-32.0, 28.0, 28.0, 14.0)
-				if dOuter >= 1.0 {
-					continue
-				}
-				outerAlpha := clamp01(0.5 - dOuter)
-				dInner := sdfRoundedBox(fx-32.0, fy-32.0, 25.5, 25.5, 11.5)
-				borderMix := clamp01(dInner + 0.5)
-
-				gradT := clamp01((fy - 4.0) / 56.0)
-				bg := lerpColor(topCol, botCol, gradT)
-				base := lerpColor(bg, borderCol, borderMix*0.55)
-
-				// Crisp anti-aliased stylized "V" emblem
-				dLeft := sdfSegment(fx, fy, 19.0, 20.0, 32.0, 45.0) - 3.6
-				dRight := sdfSegment(fx, fy, 45.0, 20.0, 32.0, 45.0) - 3.6
-				dGlyph := math.Min(dLeft, dRight)
-				if dGlyph < 0.8 {
-					cov := clamp01(0.5 - dGlyph)
-					base = blendOver(base, glyphCol, cov)
-				}
-
-				base.A = uint8(float64(base.A) * outerAlpha)
-				img.SetNRGBA(x, y, base)
-			}
-		}
-
-		var buf bytes.Buffer
-		_ = png.Encode(&buf, img)
-		appIconBytes = buf.Bytes()
-	})
-	return appIconBytes
-}
-
-func sdfSegment(px, py, ax, ay, bx, by float64) float64 {
-	pax, pay := px-ax, py-ay
-	bax, bay := bx-ax, by-ay
-	den := bax*bax + bay*bay
-	h := 0.0
-	if den > 0 {
-		h = clamp01((pax*bax + pay*bay) / den)
-	}
-	return math.Hypot(pax-bax*h, pay-bay*h)
-}
-
-func sdfRoundedBox(px, py, bx, by, r float64) float64 {
-	qx := math.Abs(px) - bx + r
-	qy := math.Abs(py) - by + r
-	outDist := math.Hypot(math.Max(qx, 0), math.Max(qy, 0))
-	inDist := math.Min(math.Max(qx, qy), 0)
-	return outDist + inDist - r
-}
-
-func clamp01(v float64) float64 {
-	if v < 0 {
-		return 0
-	}
-	if v > 1 {
-		return 1
-	}
-	return v
-}
-
-func lerpColor(a, b color.NRGBA, t float64) color.NRGBA {
-	return color.NRGBA{
-		R: uint8(float64(a.R)*(1-t) + float64(b.R)*t),
-		G: uint8(float64(a.G)*(1-t) + float64(b.G)*t),
-		B: uint8(float64(a.B)*(1-t) + float64(b.B)*t),
-		A: uint8(float64(a.A)*(1-t) + float64(b.A)*t),
-	}
-}
-
-func blendOver(dst, src color.NRGBA, cov float64) color.NRGBA {
-	sa := (float64(src.A) / 255.0) * cov
-	inv := 1.0 - sa
-	return color.NRGBA{
-		R: uint8(float64(src.R)*sa + float64(dst.R)*inv),
-		G: uint8(float64(src.G)*sa + float64(dst.G)*inv),
-		B: uint8(float64(src.B)*sa + float64(dst.B)*inv),
-		A: uint8(math.Min(255, float64(dst.A)+255.0*sa*inv)),
-	}
+	return resources.IconPNG
 }

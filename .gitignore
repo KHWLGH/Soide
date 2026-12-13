@@ -11,6 +11,8 @@ coverage.*
 
 # Local runtime state & logs
 config.json
+power_rollback.json
+*.corrupt
 *.log
 
 # Editor & OS metadata

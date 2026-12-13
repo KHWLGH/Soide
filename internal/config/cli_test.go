@@ -289,3 +289,40 @@ func TestCLIVersionFlagAndFormatting(t *testing.T) {
 		t.Fatalf("stdout output = %q, want %q", stdoutBuf.String(), want)
 	}
 }
+
+func TestReportInstanceLockErrorGUIAndHeadless(t *testing.T) {
+	sampleErr := errors.New("mutex already exists")
+
+	// 1. GUI mode writes both early log & file log and shows a native warning dialog.
+	var earlyMsg, fileMsg, dlgTitle, dlgText string
+	ReportInstanceLockError(
+		CLIOptions{},
+		sampleErr,
+		func(format string, args ...any) { earlyMsg = fmt.Sprintf(format, args...) },
+		func(line string) { fileMsg = line },
+		func(title, text string) { dlgTitle, dlgText = title, text },
+	)
+	if !strings.Contains(earlyMsg, "mutex already exists") || !strings.Contains(fileMsg, "mutex already exists") {
+		t.Fatalf("expected conflict logged in GUI mode: early=%q file=%q", earlyMsg, fileMsg)
+	}
+	if dlgTitle == "" || !strings.Contains(dlgText, "-headless") {
+		t.Fatalf("expected GUI warning dialog on daemon conflict, got title=%q text=%q", dlgTitle, dlgText)
+	}
+
+	// 2. -headless mode logs conflict without blocking on a GUI dialog.
+	dialogShown := false
+	earlyMsg, fileMsg = "", ""
+	ReportInstanceLockError(
+		CLIOptions{Headless: true},
+		sampleErr,
+		func(format string, args ...any) { earlyMsg = fmt.Sprintf(format, args...) },
+		func(line string) { fileMsg = line },
+		func(title, text string) { dialogShown = true },
+	)
+	if dialogShown {
+		t.Fatal("-headless mode must not pop up a GUI MessageBox")
+	}
+	if !strings.Contains(earlyMsg, "mutex already exists") || !strings.Contains(fileMsg, "mutex already exists") {
+		t.Fatalf("expected conflict logged in headless mode: early=%q file=%q", earlyMsg, fileMsg)
+	}
+}

@@ -61,7 +61,9 @@ type Ledger struct {
 	hzModified bool
 	originalHz uint32
 
-	procOps *procPolicyOps
+	powerRollbackPath string
+	procOps           *procPolicyOps
+	powerOps          *powerPolicyOps
 }
 
 func NewLedger() *Ledger {
@@ -417,24 +419,29 @@ func (l *Ledger) SwitchToBatteryOverlay() bool {
 	if l.closed {
 		return false
 	}
+	pOps := l.powerOpsOrDefault()
 
 	if !l.overlayModified {
-		cur, err := winapi.GetDCPowerMode()
+		cur, err := pOps.getDCPowerMode()
 		if err != nil {
 			return false
 		}
 		if cur == winapi.GuidOverlayBestPowerEfficiency {
 			return true
 		}
-		if err := winapi.SetDCPowerMode(winapi.GuidOverlayBestPowerEfficiency); err != nil {
-			return false
-		}
 		l.originalOverlay = cur
 		l.overlayModified = true
+		l.persistPowerJournalLocked()
+		if err := pOps.setDCPowerMode(winapi.GuidOverlayBestPowerEfficiency); err != nil {
+			l.overlayModified = false
+			l.originalOverlay = winapi.GUID{}
+			l.persistPowerJournalLocked()
+			return false
+		}
 		return true
 	}
 	// Re-assert Best Power Efficiency in case an earlier legacy transition was overwritten by OS.
-	_ = winapi.SetDCPowerMode(winapi.GuidOverlayBestPowerEfficiency)
+	_ = pOps.setDCPowerMode(winapi.GuidOverlayBestPowerEfficiency)
 	return true
 }
 
@@ -445,15 +452,24 @@ func (l *Ledger) RestoreOverlayPowerScheme() bool {
 	if !l.overlayModified {
 		return false
 	}
-	_ = winapi.SetDCPowerMode(l.originalOverlay)
+	pOps := l.powerOpsOrDefault()
+	if err := pOps.setDCPowerMode(l.originalOverlay); err != nil && isAccessDeniedPowerErr(err) {
+		return false
+	}
 	l.overlayModified = false
+	l.originalOverlay = winapi.GUID{}
+	l.persistPowerJournalLocked()
 	return true
 }
 
 // ClearOverlayTracking forgets auto-switched DC overlay state when the user explicitly selects a mode.
 func (l *Ledger) ClearOverlayTracking() {
 	l.mu.Lock()
-	l.overlayModified = false
+	if l.overlayModified {
+		l.overlayModified = false
+		l.originalOverlay = winapi.GUID{}
+		l.persistPowerJournalLocked()
+	}
 	l.mu.Unlock()
 }
 
@@ -468,19 +484,25 @@ func (l *Ledger) DisableCPUBoostOnBattery() bool {
 	if l.boostModified {
 		return true
 	}
-	scheme, orig, err := winapi.ReadProcessorDCSetting(winapi.GuidProcessorPerfBoostMode)
+	pOps := l.powerOpsOrDefault()
+	scheme, orig, err := pOps.readProcDC(winapi.GuidProcessorPerfBoostMode)
 	if err != nil {
 		return false
 	}
 	if orig == 0 {
 		return true // already disabled
 	}
-	if err := winapi.WriteProcessorDCSetting(scheme, winapi.GuidProcessorPerfBoostMode, 0); err != nil {
-		return false
-	}
 	l.boostScheme = scheme
 	l.originalBoost = orig
 	l.boostModified = true
+	l.persistPowerJournalLocked()
+	if err := pOps.writeProcDC(scheme, winapi.GuidProcessorPerfBoostMode, 0); err != nil {
+		l.boostModified = false
+		l.boostScheme = winapi.GUID{}
+		l.originalBoost = 0
+		l.persistPowerJournalLocked()
+		return false
+	}
 	return true
 }
 
@@ -491,8 +513,14 @@ func (l *Ledger) RestoreCPUBoost() bool {
 	if !l.boostModified {
 		return false
 	}
-	_ = winapi.WriteProcessorDCSetting(l.boostScheme, winapi.GuidProcessorPerfBoostMode, l.originalBoost)
+	pOps := l.powerOpsOrDefault()
+	if err := pOps.writeProcDC(l.boostScheme, winapi.GuidProcessorPerfBoostMode, l.originalBoost); err != nil && isAccessDeniedPowerErr(err) {
+		return false
+	}
 	l.boostModified = false
+	l.boostScheme = winapi.GUID{}
+	l.originalBoost = 0
+	l.persistPowerJournalLocked()
 	return true
 }
 
@@ -506,24 +534,30 @@ func (l *Ledger) ApplyCPUMaxStateOnBattery(pct uint32) bool {
 	if l.closed {
 		return false
 	}
+	pOps := l.powerOpsOrDefault()
 
 	if !l.cpuCapModified {
-		scheme, orig, err := winapi.ReadProcessorDCSetting(winapi.GuidProcessorThrottleMax)
+		scheme, orig, err := pOps.readProcDC(winapi.GuidProcessorThrottleMax)
 		if err != nil {
 			return false
 		}
 		if orig == pct {
 			return true
 		}
-		if err := winapi.WriteProcessorDCSetting(scheme, winapi.GuidProcessorThrottleMax, pct); err != nil {
-			return false
-		}
 		l.cpuCapScheme = scheme
 		l.originalCPUCap = orig
 		l.cpuCapModified = true
+		l.persistPowerJournalLocked()
+		if err := pOps.writeProcDC(scheme, winapi.GuidProcessorThrottleMax, pct); err != nil {
+			l.cpuCapModified = false
+			l.cpuCapScheme = winapi.GUID{}
+			l.originalCPUCap = 0
+			l.persistPowerJournalLocked()
+			return false
+		}
 		return true
 	}
-	_ = winapi.WriteProcessorDCSetting(l.cpuCapScheme, winapi.GuidProcessorThrottleMax, pct)
+	_ = pOps.writeProcDC(l.cpuCapScheme, winapi.GuidProcessorThrottleMax, pct)
 	return true
 }
 
@@ -537,8 +571,14 @@ func (l *Ledger) RestoreCPUMaxState() bool {
 	if !l.cpuCapModified {
 		return false
 	}
-	_ = winapi.WriteProcessorDCSetting(l.cpuCapScheme, winapi.GuidProcessorThrottleMax, l.originalCPUCap)
+	pOps := l.powerOpsOrDefault()
+	if err := pOps.writeProcDC(l.cpuCapScheme, winapi.GuidProcessorThrottleMax, l.originalCPUCap); err != nil && isAccessDeniedPowerErr(err) {
+		return false
+	}
 	l.cpuCapModified = false
+	l.cpuCapScheme = winapi.GUID{}
+	l.originalCPUCap = 0
+	l.persistPowerJournalLocked()
 	return true
 }
 
@@ -553,11 +593,12 @@ func (l *Ledger) SwitchTo60HzOnBattery() bool {
 	if l.hzModified {
 		return true
 	}
-	cur := winapi.GetCurrentRefreshRateHz()
+	pOps := l.powerOpsOrDefault()
+	cur := pOps.getRefreshHz()
 	if cur <= 60 {
 		return false
 	}
-	prev, err := winapi.SetPrimaryRefreshRateHz(60)
+	prev, err := pOps.setRefreshHz(60)
 	if err != nil || prev <= 60 {
 		return false
 	}
@@ -573,8 +614,9 @@ func (l *Ledger) RestoreRefreshRate() bool {
 	if !l.hzModified {
 		return false
 	}
+	pOps := l.powerOpsOrDefault()
 	if l.originalHz > 0 {
-		_, _ = winapi.SetPrimaryRefreshRateHz(l.originalHz)
+		_, _ = pOps.setRefreshHz(l.originalHz)
 	}
 	l.hzModified = false
 	l.originalHz = 0
@@ -685,6 +727,9 @@ func (l *Ledger) RestoreAll() (restoredProcs int, restoredOverlay bool) {
 	origHz := l.originalHz
 	l.hzModified = false
 	l.originalHz = 0
+
+	journalPath := l.powerRollbackPath
+	pOps := l.powerOpsOrDefault()
 	l.mu.Unlock()
 
 	for key, orig := range snapshot {
@@ -692,19 +737,35 @@ func (l *Ledger) RestoreAll() (restoredProcs int, restoredOverlay bool) {
 			restoredProcs++
 		}
 	}
+
+	var left powerRollbackRecord
 	if needOverlay {
-		if err := winapi.SetDCPowerMode(origOverlay); err == nil {
+		if err := pOps.setDCPowerMode(origOverlay); err == nil {
 			restoredOverlay = true
+		} else if isAccessDeniedPowerErr(err) {
+			left.OverlayModified = true
+			left.OriginalOverlay = formatGUID(origOverlay)
 		}
 	}
 	if needBoost {
-		_ = winapi.WriteProcessorDCSetting(boostScheme, winapi.GuidProcessorPerfBoostMode, origBoost)
+		if err := pOps.writeProcDC(boostScheme, winapi.GuidProcessorPerfBoostMode, origBoost); err != nil && isAccessDeniedPowerErr(err) {
+			left.BoostModified = true
+			left.BoostScheme = formatGUID(boostScheme)
+			left.OriginalBoost = origBoost
+		}
 	}
 	if needCPUCap {
-		_ = winapi.WriteProcessorDCSetting(cpuCapScheme, winapi.GuidProcessorThrottleMax, origCPUCap)
+		if err := pOps.writeProcDC(cpuCapScheme, winapi.GuidProcessorThrottleMax, origCPUCap); err != nil && isAccessDeniedPowerErr(err) {
+			left.CPUCapModified = true
+			left.CPUCapScheme = formatGUID(cpuCapScheme)
+			left.OriginalCPUCap = origCPUCap
+		}
+	}
+	if needOverlay || needBoost || needCPUCap {
+		_ = writeOrRemovePowerJournal(journalPath, left)
 	}
 	if needHz && origHz > 0 {
-		_, _ = winapi.SetPrimaryRefreshRateHz(origHz)
+		_, _ = pOps.setRefreshHz(origHz)
 	}
 	return restoredProcs, restoredOverlay
 }

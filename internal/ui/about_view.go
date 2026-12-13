@@ -33,10 +33,7 @@ func (s *Shell) renderAboutTab(c *ui.Context) {
 		ui.Column(c).FillWidth().Gap(12).Children(func() {
 			// Card 1: Clean Brand Header
 			ui.Row(c).FillWidth().Padding(16, 18).Gap(14).AlignItems(ui.Center).Radius(10).Background(cardBg(t)).Border(1, t.Border).Children(func() {
-				ui.Box(c).Size(48, 48).Shrink(0).Radius(12).
-					Background(t.Accent.Alpha(0.14)).Border(1, t.Accent.Alpha(0.28)).Center().Children(func() {
-					ui.Icon(c, icoBrand).Size(26, 26).TextColor(t.Accent)
-				})
+				renderBrandIcon(c, 50, 12)
 
 				ui.Column(c).Grow(1).MinWidth(0).Gap(4).Children(func() {
 					ui.Row(c).AlignItems(ui.Center).Gap(8).Children(func() {

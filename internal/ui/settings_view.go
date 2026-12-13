@@ -101,21 +101,22 @@ func (s *Shell) renderSettingsTab(c *ui.Context) {
 
 				ui.Divider(c)
 
-				settingRow(c, "快速清理快捷键", "", s.hotkeyErr, func() {
+				settingRow(c, "快速清理快捷键", "留空并应用可禁用全局快捷键", s.hotkeyErr, func() {
 					ui.Row(c).AlignItems(ui.Center).Gap(8).Children(func() {
-						submitted := ui.TextInput(c, &s.hotkeyEdit).Placeholder("Ctrl+Alt+M").Width(140).Submitted()
+						submitted := ui.TextInput(c, &s.hotkeyEdit).Placeholder("留空禁用，默认 Ctrl+Alt+M").Width(160).Submitted()
 						clicked := iconLabelButton(c, icoCheck, "应用", false).Clicked()
 						if submitted || clicked {
 							candidate := strings.TrimSpace(s.hotkeyEdit)
-							if candidate == "" {
-								candidate = config.Default().GlobalHotkey
-							}
 							if s.rebindGlobalHotkey(candidate) {
 								s.cfg.GlobalHotkey = candidate
 								s.cfg.Normalize()
 								s.hotkeyEdit = s.cfg.GlobalHotkey
 								dirty = true
-								c.Toast(fmt.Sprintf("快捷键已设为 %s", s.cfg.GlobalHotkey))
+								if s.cfg.GlobalHotkey == "" {
+									c.Toast("已禁用全局快捷键")
+								} else {
+									c.Toast(fmt.Sprintf("快捷键已设为 %s", s.cfg.GlobalHotkey))
+								}
 							}
 						}
 					})

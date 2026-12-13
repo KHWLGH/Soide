@@ -124,6 +124,31 @@ func LogEarlyError(format string, args ...any) {
 	log.New(out, "", log.LstdFlags|log.Lmicroseconds).Printf(format, args...)
 }
 
+// ReportInstanceLockError logs a single-instance daemon conflict and, in GUI mode
+// (where windowsgui builds have no attached terminal), surfaces a native dialog
+// plus a diagnostic line in soide.log so launches never fail silently.
+func ReportInstanceLockError(
+	opts CLIOptions,
+	lockErr error,
+	logEarly func(format string, args ...any),
+	writeLogFile func(line string),
+	showDialog func(title, text string),
+) {
+	msg := fmt.Sprintf("[Error] Another Soide instance (GUI or headless) is already running: %v", lockErr)
+	if logEarly != nil {
+		logEarly("%s", msg)
+	}
+	if writeLogFile != nil {
+		writeLogFile(msg)
+	}
+	if !opts.Once && !opts.Headless && showDialog != nil {
+		showDialog(
+			"Soide 已在运行",
+			"检测到已有 Soide 后台守护实例（如 -headless 模式）正在运行。\n\n请先退出正在运行的后台实例，再启动图形界面。",
+		)
+	}
+}
+
 // RunPanicGuard stops the governor (when active) before releasing job caps and restoring dyed processes.
 func RunPanicGuard(
 	rec any,

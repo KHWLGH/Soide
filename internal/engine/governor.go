@@ -95,14 +95,18 @@ type Governor struct {
 	lastReport          *ReapReport
 	sessionCleanCount   int
 	sessionFreedMB      float64
-	screenOffTimer      *time.Timer
-	batteryOverlayTimer *time.Timer
-	onStateChange       func()
-	onTrayRefresh       func()
-	onAutoCleanDone     func(*ReapReport)
+	screenOffTimer        *time.Timer
+	batteryOverlayTimer   *time.Timer
+	pendingPowerReconcile bool
+	pendingDisplayChange  bool
+	pendingDisplayOn      bool
+	onStateChange         func()
+	onTrayRefresh         func()
+	onAutoCleanDone       func(*ReapReport)
 
 	focusCh       chan uint32
 	powerWakeCh   chan struct{}
+	powerEvtCh    chan struct{}
 	lowMemWakeCh  chan struct{}
 	stopCh        chan struct{}
 	stopCtx       context.Context
@@ -154,6 +158,7 @@ func NewGovernor(
 		unfocusedSince: make(map[ProcKey]time.Time, 64),
 		focusCh:        make(chan uint32, 32),
 		powerWakeCh:    make(chan struct{}, 4),
+		powerEvtCh:     make(chan struct{}, 1),
 		lowMemWakeCh:   make(chan struct{}, 1),
 		stopCh:         make(chan struct{}),
 		stopCtx:        stopCtx,
@@ -485,9 +490,10 @@ func (g *Governor) Start() error {
 	}
 
 	g.hookStarted.Store(true)
-	g.wg.Add(4)
+	g.wg.Add(5)
 	go g.safeGo("WinEventHook", g.runPinnedWinEventThread)
 	go g.safeGo("AdaptiveDyeLoop", g.runAdaptiveDyeLoop)
+	go g.safeGo("PowerEventLoop", g.runPowerEventLoop)
 	go g.safeGo("LowMemoryWatcher", g.runLowMemoryWatcher)
 	go g.safeGo("MaintenanceLoop", g.runPeriodicMaintenanceLoop)
 
@@ -840,18 +846,15 @@ func (g *Governor) onForegroundChanged(newPID uint32) {
 }
 
 func (g *Governor) handlePowerBroadcast(setting winapi.GUID, val uint32) {
-	var pctOrStatusChanged bool
-	var displayChanged bool
-	var displayOn bool
-
+	// Keep the OS PowerSettingRegisterNotification callback strictly non-blocking:
+	// only update state flags under g.mu and signal the dedicated PowerEventLoop goroutine.
 	g.mu.Lock()
 	if g.stopped {
 		g.mu.Unlock()
 		return
 	}
-	g.asyncWG.Add(1)
-	defer g.asyncWG.Done()
 
+	enqueue := false
 	switch setting {
 	case winapi.GuidACDCPowerSource:
 		onBat := val == winapi.PowerSourceDC || val == winapi.PowerSourceUPS
@@ -860,39 +863,78 @@ func (g *Governor) handlePowerBroadcast(setting winapi.GUID, val uint32) {
 		}
 		if g.powerState.OnBattery != onBat {
 			g.powerState.OnBattery = onBat
-			pctOrStatusChanged = true
+			g.pendingPowerReconcile = true
+			enqueue = true
 		}
 	case winapi.GuidBatteryPercentageRemaining:
 		g.powerState.HasBattery = true
 		if g.powerState.BatteryPercent != int(val) {
 			g.powerState.BatteryPercent = int(val)
-			pctOrStatusChanged = true
+			g.pendingPowerReconcile = true
+			enqueue = true
 		}
 	case winapi.GuidPowerSavingStatus:
 		saver := (val == 1)
 		if g.powerState.BatterySaverOn != saver {
 			g.powerState.BatterySaverOn = saver
-			pctOrStatusChanged = true
+			g.pendingPowerReconcile = true
+			enqueue = true
 		}
 	case winapi.GuidConsoleDisplayState:
 		if g.powerState.DisplayState != val {
 			g.powerState.DisplayState = val
-			displayChanged = true
-			displayOn = (val == winapi.DisplayStateOn)
+			g.pendingDisplayChange = true
+			g.pendingDisplayOn = (val == winapi.DisplayStateOn)
+			enqueue = true
 		}
 	}
 	g.mu.Unlock()
 
-	if g.isStopped() {
-		return
+	if enqueue {
+		select {
+		case g.powerEvtCh <- struct{}{}:
+		default:
+		}
 	}
+}
 
-	if pctOrStatusChanged {
-		g.reconcilePowerMode(true)
+func (g *Governor) runPowerEventLoop() {
+	defer g.wg.Done()
+	for {
+		select {
+		case <-g.stopCh:
+			return
+		case <-g.powerEvtCh:
+			g.drainPendingPowerEvents()
+		}
 	}
+}
 
-	if displayChanged && !g.isStopped() {
-		g.handleDisplayTransition(displayOn)
+func (g *Governor) drainPendingPowerEvents() {
+	for {
+		g.mu.Lock()
+		if g.stopped {
+			g.pendingPowerReconcile = false
+			g.pendingDisplayChange = false
+			g.mu.Unlock()
+			return
+		}
+		doPower := g.pendingPowerReconcile
+		g.pendingPowerReconcile = false
+		doDisplay := g.pendingDisplayChange
+		displayOn := g.pendingDisplayOn
+		g.pendingDisplayChange = false
+		g.mu.Unlock()
+
+		if !doPower && !doDisplay {
+			return
+		}
+		if doPower && !g.isStopped() {
+			g.reconcilePowerMode(true)
+		}
+		if doDisplay && !g.isStopped() {
+			g.handleDisplayTransition(displayOn)
+		}
 	}
 }
 

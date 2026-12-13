@@ -3,11 +3,15 @@
 package engine
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 	"errors"
+	"fmt"
+	"log"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"runtime"
 	"strconv"
 	"sync"
@@ -1712,5 +1716,263 @@ func TestGovernorStopCancelsAndWaitsForAsyncWSLRelief(t *testing.T) {
 	time.Sleep(30 * time.Millisecond)
 	if got := calls.Load(); got != 1 {
 		t.Fatalf("async WSL relief calls = %d, want 1 (post-Stop call must be ignored)", got)
+	}
+}
+
+func TestPowerRollbackJournalCrashRecoveryAndAccessDenied(t *testing.T) {
+	journalPath := filepath.Join(t.TempDir(), "power_rollback.json")
+	scheme := winapi.GUID{Data1: 0x381B4222, Data2: 0xF694, Data3: 0x41F0, Data4: [8]byte{0x96, 0x85, 0xFF, 0x5B, 0xB2, 0x60, 0xDF, 0x2E}}
+
+	if parsed, err := parseGUID(formatGUID(scheme)); err != nil || parsed != scheme {
+		t.Fatalf("GUID roundtrip failed: parsed=%+v err=%v", parsed, err)
+	}
+
+	var mu sync.Mutex
+	curOverlay := winapi.GuidOverlayBestPerformance
+	curBoost := uint32(2)
+	curCPUCap := uint32(100)
+	var denyProcWrites atomic.Bool
+	var failNextBoostWrite atomic.Bool
+	var sawJournalBeforeWrite atomic.Bool
+
+	makePowerOps := func() *powerPolicyOps {
+		return &powerPolicyOps{
+			getDCPowerMode: func() (winapi.GUID, error) {
+				mu.Lock()
+				defer mu.Unlock()
+				return curOverlay, nil
+			},
+			setDCPowerMode: func(g winapi.GUID) error {
+				mu.Lock()
+				curOverlay = g
+				mu.Unlock()
+				return nil
+			},
+			readProcDC: func(setting winapi.GUID) (winapi.GUID, uint32, error) {
+				mu.Lock()
+				defer mu.Unlock()
+				if setting == winapi.GuidProcessorPerfBoostMode {
+					return scheme, curBoost, nil
+				}
+				return scheme, curCPUCap, nil
+			},
+			writeProcDC: func(s, setting winapi.GUID, val uint32) error {
+				if setting == winapi.GuidProcessorPerfBoostMode && val == 0 {
+					if _, err := os.Stat(journalPath); err == nil {
+						sawJournalBeforeWrite.Store(true)
+					}
+					if failNextBoostWrite.Swap(false) {
+						return fmt.Errorf("PowerWriteDCValueIndex returned 0x5")
+					}
+				}
+				if denyProcWrites.Load() {
+					return fmt.Errorf("PowerWriteDCValueIndex returned 0x5")
+				}
+				mu.Lock()
+				if setting == winapi.GuidProcessorPerfBoostMode {
+					curBoost = val
+				} else if setting == winapi.GuidProcessorThrottleMax {
+					curCPUCap = val
+				}
+				mu.Unlock()
+				return nil
+			},
+			getRefreshHz: func() uint32 { return 60 },
+			setRefreshHz: func(targetHz uint32) (uint32, error) { return 60, nil },
+		}
+	}
+
+	// 1. Failed OS write must revert journal cleanly (no orphaned file left behind).
+	ledFail := NewLedger()
+	ledFail.SetPowerRollbackPath(journalPath)
+	ledFail.powerOps = makePowerOps()
+	failNextBoostWrite.Store(true)
+	if ledFail.DisableCPUBoostOnBattery() {
+		t.Fatal("expected DisableCPUBoostOnBattery to fail when writeProcDC fails")
+	}
+	if !sawJournalBeforeWrite.Load() {
+		t.Fatal("expected journal written BEFORE OS writeProcDC call")
+	}
+	if _, err := os.Stat(journalPath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected journal removed after failed OS write, stat err=%v", err)
+	}
+
+	// 2. Apply all 3 persistent DC power settings, then simulate hard crash (no RestoreAll).
+	led1 := NewLedger()
+	led1.SetPowerRollbackPath(journalPath)
+	led1.powerOps = makePowerOps()
+	if !led1.SwitchToBatteryOverlay() || !led1.DisableCPUBoostOnBattery() || !led1.ApplyCPUMaxStateOnBattery(80) {
+		t.Fatal("failed to apply DC power profile in led1")
+	}
+	if curOverlay != winapi.GuidOverlayBestPowerEfficiency || curBoost != 0 || curCPUCap != 80 {
+		t.Fatalf("unexpected mutated OS state: overlay=%v boost=%d cap=%d", curOverlay, curBoost, curCPUCap)
+	}
+	if _, err := os.Stat(journalPath); err != nil {
+		t.Fatalf("expected power_rollback.json persisted after DC profile applied: %v", err)
+	}
+
+	// 3. Restart non-elevated: overlay recovers, boost/cpuCap hit ACCESS_DENIED and must remain preserved
+	// even if led2 modifies overlay again and exits cleanly!
+	var logBuf bytes.Buffer
+	logger := log.New(&logBuf, "", 0)
+	denyProcWrites.Store(true)
+
+	led2 := NewLedger()
+	led2.SetPowerRollbackPath(journalPath)
+	led2.powerOps = makePowerOps()
+	rec, rem := led2.RecoverOrphanedPowerState(logger)
+	if rec != 1 || rem != 2 {
+		t.Fatalf("non-elevated recovery = (rec=%d, rem=%d), want (1, 2); log=%s", rec, rem, logBuf.String())
+	}
+	if curOverlay != winapi.GuidOverlayBestPerformance {
+		t.Fatalf("overlay not recovered on non-elevated startup: %v", curOverlay)
+	}
+	// Mutating overlay during non-elevated session must NOT wipe retained boost/cpuCap entries from journal.
+	if !led2.SwitchToBatteryOverlay() {
+		t.Fatal("led2 SwitchToBatteryOverlay failed")
+	}
+	led2.RestoreAll()
+	if _, err := os.Stat(journalPath); err != nil {
+		t.Fatalf("expected journal preserved with deferred access-denied entries after led2 RestoreAll: %v", err)
+	}
+
+	// 4. Restart elevated: recovers remaining boost (2) + cpuCap (100) and deletes journal!
+	denyProcWrites.Store(false)
+	led3 := NewLedger()
+	led3.SetPowerRollbackPath(journalPath)
+	led3.powerOps = makePowerOps()
+	rec, rem = led3.RecoverOrphanedPowerState(logger)
+	if rec != 2 || rem != 0 {
+		t.Fatalf("elevated recovery = (rec=%d, rem=%d), want (2, 0); log=%s", rec, rem, logBuf.String())
+	}
+	if curBoost != 2 || curCPUCap != 100 {
+		t.Fatalf("boost/cpuCap not restored to originals: boost=%d cap=%d", curBoost, curCPUCap)
+	}
+	if _, err := os.Stat(journalPath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected power_rollback.json deleted after full recovery, stat err=%v", err)
+	}
+
+	// 5. Normal RestoreAll deletes journal cleanly.
+	led4 := NewLedger()
+	led4.SetPowerRollbackPath(journalPath)
+	led4.powerOps = makePowerOps()
+	if !led4.DisableCPUBoostOnBattery() {
+		t.Fatal("led4 DisableCPUBoostOnBattery failed")
+	}
+	led4.RestoreAll()
+	if curBoost != 2 {
+		t.Fatalf("led4 RestoreAll did not restore boost=2, got %d", curBoost)
+	}
+	if _, err := os.Stat(journalPath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected power_rollback.json deleted after clean RestoreAll, stat err=%v", err)
+	}
+
+	// 6. Corrupt journal backed up to .corrupt without panicking.
+	if err := os.WriteFile(journalPath, []byte("{corrupt"), 0644); err != nil {
+		t.Fatalf("WriteFile corrupt journal: %v", err)
+	}
+	led5 := NewLedger()
+	led5.SetPowerRollbackPath(journalPath)
+	led5.powerOps = makePowerOps()
+	rec, rem = led5.RecoverOrphanedPowerState(logger)
+	if rec != 0 || rem != 0 {
+		t.Fatalf("corrupt journal returned (%d, %d), want (0, 0)", rec, rem)
+	}
+	if _, err := os.Stat(journalPath + ".corrupt"); err != nil {
+		t.Fatalf("expected .corrupt backup for invalid power journal: %v", err)
+	}
+}
+
+func TestGovernorPowerBroadcastNonBlockingAndDecoupled(t *testing.T) {
+	snap := NewSnapshotter()
+	capEntered := make(chan struct{})
+	capRelease := make(chan struct{})
+	var capOnce sync.Once
+
+	snap.queryForegroundPID = func() uint32 { return 0 }
+	snap.queryAudioPIDs = func(_, _ time.Duration) map[uint32]struct{} { return nil }
+	snap.querySystemProcessBuf = func(buf []byte) ([]byte, error) {
+		capOnce.Do(func() {
+			close(capEntered)
+			<-capRelease
+		})
+		raw, names := buildSynthSysProcBuf(nil)
+		runtime.KeepAlive(names)
+		return raw, nil
+	}
+
+	led := NewLedger()
+	led.powerOps = &powerPolicyOps{
+		getDCPowerMode: func() (winapi.GUID, error) { return winapi.GuidOverlayBalanced, nil },
+		setDCPowerMode: func(winapi.GUID) error { return nil },
+		readProcDC:     func(winapi.GUID) (winapi.GUID, uint32, error) { return winapi.GUID{}, 0, nil },
+		writeProcDC:    func(winapi.GUID, winapi.GUID, uint32) error { return nil },
+		getRefreshHz:   func() uint32 { return 60 },
+		setRefreshHz:   func(uint32) (uint32, error) { return 60, nil },
+	}
+	cfg := config.Default()
+	cfg.ACBackgroundEco = false
+	cfg.ScreenOffHibernate = true
+	gov := NewGovernor(snap, led, NewReaper(snap, led), nil, cfg, nil)
+
+	// Start in battery mode so switching to AC (with ACBackgroundEco=false) invokes snapshotter.Capture inside reconcilePowerMode.
+	gov.mu.Lock()
+	gov.powerState.OnBattery = true
+	gov.powerState.DisplayState = winapi.DisplayStateOn
+	gov.appliedBatMode = true
+	gov.mu.Unlock()
+
+	var stateChanges atomic.Int32
+	gov.SetOnStateChange(func() { stateChanges.Add(1) })
+
+	gov.wg.Add(1)
+	go gov.runPowerEventLoop()
+
+	// handlePowerBroadcast MUST return immediately even when PowerEventLoop blocks inside snapshotter.Capture.
+	t0 := time.Now()
+	gov.handlePowerBroadcast(winapi.GuidACDCPowerSource, winapi.PowerSourceAC)
+	if elapsed := time.Since(t0); elapsed > 100*time.Millisecond {
+		close(capRelease)
+		gov.Stop()
+		t.Fatalf("handlePowerBroadcast blocked for %v (must be non-blocking)", elapsed)
+	}
+
+	select {
+	case <-capEntered:
+	case <-time.After(2 * time.Second):
+		close(capRelease)
+		gov.Stop()
+		t.Fatal("PowerEventLoop did not pick up AC power transition")
+	}
+
+	// Queue a display transition while PowerEventLoop is blocked in Capture: callback must STILL return immediately.
+	t1 := time.Now()
+	gov.handlePowerBroadcast(winapi.GuidConsoleDisplayState, winapi.DisplayStateOff)
+	if elapsed := time.Since(t1); elapsed > 100*time.Millisecond {
+		close(capRelease)
+		gov.Stop()
+		t.Fatalf("second handlePowerBroadcast blocked for %v", elapsed)
+	}
+
+	close(capRelease)
+
+	deadline := time.Now().Add(2 * time.Second)
+	for stateChanges.Load() < 2 {
+		if time.Now().After(deadline) {
+			gov.Stop()
+			t.Fatalf("expected >= 2 state change notifications after power + display events, got %d", stateChanges.Load())
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	stopDone := make(chan struct{})
+	go func() {
+		gov.Stop()
+		close(stopDone)
+	}()
+	select {
+	case <-stopDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Governor.Stop() timed out waiting for PowerEventLoop")
 	}
 }

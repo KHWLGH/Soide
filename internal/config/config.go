@@ -252,6 +252,11 @@ func LogPath() string {
 	return filepath.Join(DataDir(), "soide.log")
 }
 
+// PowerRollbackPath returns the crash-recovery journal path for persistent OS power modifications.
+func PowerRollbackPath() string {
+	return filepath.Join(DataDir(), "power_rollback.json")
+}
+
 const maxGraceSeconds = 86400.0
 
 const (
@@ -365,8 +370,9 @@ func isTransientSaveRenameErr(err error) bool {
 		errors.Is(err, syscall.ERROR_ACCESS_DENIED)
 }
 
-func (c *Config) Save(path string) error {
-	c.Normalize()
+// WriteFileAtomic writes data to a sibling temp file, fsyncs it, and atomically replaces path
+// with exponential backoff retries for transient Windows sharing/AV-scanner lock violations.
+func WriteFileAtomic(path string, data []byte) error {
 	dir := filepath.Dir(path)
 	if dir == "" {
 		dir = "."
@@ -376,11 +382,7 @@ func (c *Config) Save(path string) error {
 			return err
 		}
 	}
-	data, err := json.MarshalIndent(c, "", "  ")
-	if err != nil {
-		return err
-	}
-	tmpFile, err := os.CreateTemp(dir, ".soide-config-*.tmp")
+	tmpFile, err := os.CreateTemp(dir, ".soide-atomic-*.tmp")
 	if err != nil {
 		return err
 	}
@@ -422,6 +424,15 @@ func (c *Config) Save(path string) error {
 		return nil
 	}
 	return lastErr
+}
+
+func (c *Config) Save(path string) error {
+	c.Normalize()
+	data, err := json.MarshalIndent(c, "", "  ")
+	if err != nil {
+		return err
+	}
+	return WriteFileAtomic(path, data)
 }
 
 func normalizeRules(rules []ProcessRule) []ProcessRule {
@@ -539,10 +550,8 @@ func (c *Config) Normalize() {
 	}
 	// Keep legacy EnableMemoryCombine synchronized with CleanAreas.CombinePages
 	c.EnableMemoryCombine = c.CleanAreas.CombinePages
+	// Preserve empty string so users can explicitly disable the global hotkey (Default() provides "Ctrl+Alt+M").
 	c.GlobalHotkey = strings.TrimSpace(c.GlobalHotkey)
-	if c.GlobalHotkey == "" {
-		c.GlobalHotkey = "Ctrl+Alt+M"
-	}
 
 	// Backward-compatible migration: legacy configs populated CustomExclusions without WhitelistRules.
 	if len(c.WhitelistRules) == 0 && len(c.CustomExclusions) > 0 {

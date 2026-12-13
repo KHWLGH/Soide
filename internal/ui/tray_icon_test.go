@@ -81,8 +81,17 @@ func TestRenderAppIconPNG(t *testing.T) {
 	if err != nil {
 		t.Fatalf("app icon png invalid: %v", err)
 	}
-	if img.Bounds().Dx() != 64 || img.Bounds().Dy() != 64 {
-		t.Fatalf("app icon size = %dx%d, want 64x64", img.Bounds().Dx(), img.Bounds().Dy())
+	w, h := img.Bounds().Dx(), img.Bounds().Dy()
+	if w != 256 || h != 256 {
+		t.Fatalf("app icon size = %dx%d, want 256x256", w, h)
+	}
+	_, _, _, aCorner := img.At(0, 0).RGBA()
+	_, _, _, aCenter := img.At(w/2, h/2).RGBA()
+	if aCorner != 0 {
+		t.Fatalf("app icon top-left corner alpha = %d, want 0 (transparent)", aCorner)
+	}
+	if aCenter == 0 {
+		t.Fatal("app icon center pixel is unexpectedly transparent")
 	}
 }
 

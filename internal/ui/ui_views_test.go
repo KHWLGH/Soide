@@ -102,6 +102,7 @@ func TestShellViewsRenderAcrossAllTabs(t *testing.T) {
 	gov.ActivityLog().Add(engine.ActivityRule, "黑名单强制节能 2 个进程", "slack.exe, GoogleUpdater.exe")
 
 	s := NewShell(gov, snap, led, reap, ext, cfg, t.TempDir()+"\\config.json", true, "", nil)
+	t.Cleanup(func() { s.explicitQuit.Store(true) })
 	s.lastUIRefresh = time.Now()
 	s.memStatus = winapi.MemoryStatusEx{
 		MemoryLoad:    58,
@@ -456,6 +457,31 @@ func TestTrayActionMappingAndIntervalHelpers(t *testing.T) {
 	}
 }
 
+var testShellUIMu sync.Map // *Shell -> *sync.Mutex
+
+func shellUIMutex(s *Shell) *sync.Mutex {
+	v, _ := testShellUIMu.LoadOrStore(s, &sync.Mutex{})
+	return v.(*sync.Mutex)
+}
+
+func newTestViewTester(s *Shell, w, h int) *ui.Tester {
+	mu := shellUIMutex(s)
+	return ui.NewTester(func(c *ui.Context) {
+		mu.Lock()
+		defer mu.Unlock()
+		s.view(c)
+	}, w, h)
+}
+
+func newTestFlyoutTester(s *Shell, w, h int) *ui.Tester {
+	mu := shellUIMutex(s)
+	return ui.NewTester(func(c *ui.Context) {
+		mu.Lock()
+		defer mu.Unlock()
+		s.renderTrayFlyout(c)
+	}, w, h)
+}
+
 func newTestShell(t *testing.T, cfg config.Config) *Shell {
 	t.Helper()
 	cfg.Normalize()
@@ -467,7 +493,19 @@ func newTestShell(t *testing.T, cfg config.Config) *Shell {
 	cfgPath := filepath.Join(t.TempDir(), "config.json")
 	s := NewShell(gov, snap, led, reap, ext, cfg, cfgPath, true, "", nil)
 	s.lastUIRefresh = time.Now()
-	s.uiRunner = func(fn func()) { fn() }
+	mu := shellUIMutex(s)
+	s.uiRunner = func(fn func()) {
+		mu.Lock()
+		defer mu.Unlock()
+		if s.explicitQuit.Load() {
+			return
+		}
+		fn()
+	}
+	t.Cleanup(func() {
+		s.explicitQuit.Store(true)
+		testShellUIMu.Delete(s)
+	})
 	s.isAutostartReg = func() bool { return false }
 	s.setAutostartTask = func(bool, string) error { return nil }
 	s.trimProcessWSHook = func(engine.ProcKey) error { return nil }
@@ -527,7 +565,7 @@ func TestProcessContextMenuLatchesProcKeyAcrossReorder(t *testing.T) {
 		t.Fatal("procMenuItemID collided for distinct ProcKeys")
 	}
 
-	tt := ui.NewTester(s.view, 980, 640)
+	tt := newTestViewTester(s, 980, 640)
 	if err := tt.RightClick("chrome.exe"); err != nil {
 		t.Fatalf("RightClick(chrome.exe) failed: %v", err)
 	}
@@ -632,7 +670,7 @@ func TestGlobalHotkeyAtomicRebindAndSettingsDirtyGuard(t *testing.T) {
 	s.setActiveTab(4)
 	s.hotkeyEdit = "Ctrl+Shift+X"
 
-	tt := ui.NewTester(s.view, 980, 640)
+	tt := newTestViewTester(s, 980, 640)
 	if err := tt.Click("应用"); err != nil {
 		t.Fatalf("Click(应用) failed: %v", err)
 	}
@@ -645,6 +683,23 @@ func TestGlobalHotkeyAtomicRebindAndSettingsDirtyGuard(t *testing.T) {
 	loaded := config.Load(s.cfgPath)
 	if loaded.GlobalHotkey != "Ctrl+Alt+M" {
 		t.Fatalf("saved config GlobalHotkey = %q, want unchanged Ctrl+Alt+M", loaded.GlobalHotkey)
+	}
+
+	// Clearing hotkey input and clicking Apply unregisters the active hotkey and persists empty string.
+	ops = nil
+	s.hotkeyEdit = "   "
+	tt.Frame()
+	if err := tt.Click("应用"); err != nil {
+		t.Fatalf("Click(应用) for clearing hotkey failed: %v", err)
+	}
+	if s.activeHotkey != "" || s.cfg.GlobalHotkey != "" || s.hotkeyErr != "" {
+		t.Fatalf("clearing hotkey left stale state: active=%q cfg=%q err=%q", s.activeHotkey, s.cfg.GlobalHotkey, s.hotkeyErr)
+	}
+	if !reflect.DeepEqual(ops, []string{"unreg:Ctrl+Alt+M"}) {
+		t.Fatalf("ops on clear = %v, want [unreg:Ctrl+Alt+M]", ops)
+	}
+	if loadedCleared := config.Load(s.cfgPath); loadedCleared.GlobalHotkey != "" {
+		t.Fatalf("reloaded GlobalHotkey after clear = %q, want empty", loadedCleared.GlobalHotkey)
 	}
 }
 
@@ -861,7 +916,7 @@ func TestAsyncOffUIThreadAutostartTrimAndFlyoutErrors(t *testing.T) {
 	}
 
 	// Flyout renders the error banner visibly.
-	flyTT := ui.NewTester(s.renderTrayFlyout, flyoutWidth, 520)
+	flyTT := newTestFlyoutTester(s, flyoutWidth, 520)
 	if !flyTT.HasText(s.flyoutErrMsg) {
 		t.Fatalf("tray flyout did not render trim error %q", s.flyoutErrMsg)
 	}
@@ -931,7 +986,7 @@ func TestAboutAndSettingsUseCachedLogAndConfigPaths(t *testing.T) {
 	}
 
 	s.setActiveTab(5) // 关于
-	tt := ui.NewTester(s.view, 980, 640)
+	tt := newTestViewTester(s, 980, 640)
 	tt.Frame()
 	if !tt.HasText(wantLog) {
 		t.Fatalf("about tab did not show cached logPath %q", wantLog)
@@ -1028,7 +1083,7 @@ func TestRulesViewSubTabClearModalResetAndInPlaceEdit(t *testing.T) {
 	s.presetCatIndex = 0
 	s.presetSelected = map[string]bool{"code.exe": true}
 	s.presetModalOpen = true
-	tt := ui.NewTester(s.view, 980, 640)
+	tt := newTestViewTester(s, 980, 640)
 	if err := tt.Click("导入所选 (1)"); err != nil {
 		t.Fatalf("Click(导入所选 (1)) failed: %v", err)
 	}
@@ -1071,7 +1126,7 @@ func TestCustomCapEditClearedOnSelectionChangeAndWindowClose(t *testing.T) {
 	s.selectedKey = k1
 	s.customCapEdit = "512"
 
-	tt := ui.NewTester(s.view, 980, 640)
+	tt := newTestViewTester(s, 980, 640)
 	if err := tt.Click("beta.exe"); err != nil {
 		t.Fatalf("Click(beta.exe) failed: %v", err)
 	}

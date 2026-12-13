@@ -8,6 +8,8 @@ import (
 	"image/png"
 	"sync"
 
+	"soide/resources"
+
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
 )
@@ -25,7 +27,7 @@ var (
 	icoBrand = ui.MustParseSVG([]byte(
 		`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round">` +
 			`<rect x="3" y="3" width="18" height="18" rx="5"/>` +
-			`<path d="M8 8.5 12 16l4-7.5"/>` +
+			`<path d="M6.5 14.5 9.2 9.5c.7-1.3 2.5-1.3 3.3 0l2 3.3c.6 1 1.7 1.6 2.9 1.6h.6"/>` +
 			`</svg>`,
 	))
 
@@ -74,9 +76,23 @@ var (
 )
 
 var (
-	menuIconCacheMu sync.Mutex
-	menuIconCache   = make(map[*ui.SVG]*mygo.MenuIcon, 24)
+	menuIconCacheMu    sync.Mutex
+	menuIconCache      = make(map[*ui.SVG]*mygo.MenuIcon, 24)
+	getBrandIconBitmap = sync.OnceValue(func() *ui.Bitmap {
+		bmp, _ := ui.DecodeBitmap(resources.IconPNG)
+		return bmp
+	})
 )
+
+// renderBrandIcon draws the embedded full-color Soide app icon, falling back to the monochrome SVG mark.
+func renderBrandIcon(c *ui.Context, size, radius float32) {
+	if bmp := getBrandIconBitmap(); bmp != nil {
+		ui.Image(c, bmp).Size(size, size).Radius(radius).Shrink(0)
+		return
+	}
+	t := c.Theme()
+	ui.Icon(c, icoBrand).Size(size, size).TextColor(t.Accent).Shrink(0)
+}
 
 // menuIconFor rasterizes any vector SVG once into a monochrome template MenuIcon
 // that automatically adapts to Windows 11 Light/Dark native menus.

@@ -1,35 +1,144 @@
-# Soide v0.1.0
+<div align="center">
+  <img src="resources/icon.png" width="88" alt="Soide 图标" />
 
-面向 Windows 10 / 11 x64 的零 WebView 纯原生（`CGO_ENABLED=0` + [`egoist/mygo` `v0.11.0`](https://github.com/egoist/mygo) `package ui` Direct3D 11 / Mica）内存治理、离电深度省电与进程限额守护工具。
+  <h1>Soide</h1>
 
-## 一键编译与启动
+  <p>
+    <strong>削いで、</strong> · <code>so-i-de</code><br />
+    面向 Windows 10 / 11 x64 的零 WebView 纯原生内存治理、离电深度省电与进程限额守护工具
+  </p>
+
+  <p>
+    <a href="#快速开始"><img src="https://img.shields.io/badge/platform-Windows%2010%20%7C%2011%20x64-0078D4?style=flat-square&labelColor=1E293B" alt="Platform Windows 10/11 x64" /></a>
+    <a href="docs/DEVELOPMENT.md"><img src="https://img.shields.io/badge/Go-1.27%2B%20(CGO__ENABLED%3D0)-00ADD8?style=flat-square&labelColor=1E293B&logo=go&logoColor=white" alt="Go 1.27+ Pure Go" /></a>
+    <a href="https://github.com/egoist/mygo"><img src="https://img.shields.io/badge/UI-egoist%2Fmygo%20D3D11%20%C2%B7%20Mica-0EA5E9?style=flat-square&labelColor=1E293B" alt="egoist/mygo D3D11 Mica" /></a>
+    <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/version-v0.1.0-0D9488?style=flat-square&labelColor=1E293B" alt="Version v0.1.0" /></a>
+  </p>
+
+  <p>
+    <a href="#核心功能">核心功能</a> ·
+    <a href="#技术栈与架构概览">技术架构</a> ·
+    <a href="#快速开始">快速开始</a> ·
+    <a href="#文档导航">文档导航</a> ·
+    <a href="CHANGELOG.md">更新日志</a>
+  </p>
+</div>
+
+---
+
+## 项目简介
+
+**Soide** 是一款面向 Windows 10 / 11 x64 的纯原生系统资源治理工具，基于 **Go（`CGO_ENABLED=0`）** 与 [`egoist/mygo`](https://github.com/egoist/mygo) Direct3D 11 / Mica 引擎构建，不依赖 WebView、Electron 或外部运行库，单文件体积约 **13 MB**。
+
+它将 **9 项内核级内存清理**、**事件驱动后台 EcoQoS 节能与离电深省**、**无 OOM 物理内存控载限额** 与 **WSL2 页缓存按需释放** 整合在同一轻量守护进程中。在持续削减冗余占用与后台发热的同时，通过全屏游戏检测、全设备音视频感知、前台进程树保护与内置微白名单保持前台零打扰，并在退出或异常恢复时执行全量无损回滚。
+
+> [!NOTE]
+> 默认便携运行：优先读写程序同目录的 `config.json` 与滚动日志 `soide.log`；当安装目录只读时自动回退至 `%APPDATA%\Soide`。
+
+## 核心功能
+
+<table>
+  <tr>
+    <td width="50%" valign="top">
+      <strong>🧹 9 项内存清理与三模式收割</strong><br /><br />
+      提供快速清理、全 9 项深度清理与托盘单项立即清理，覆盖后台工作集、系统工作集、系统文件缓存、修改的文件缓存（卷级刷盘）、低优/全部待机缓存、待写入页、注册表缓存与合并重复页；支持高内存阈值触发、定时清理与 ISLC 待机缓存膨胀守护。
+    </td>
+    <td width="50%" valign="top">
+      <strong>🍃 事件驱动后台节能与离电深省</strong><br /><br />
+      通过 WinEvent 钩子零轮询追踪前台切换，对后台非豁免进程按宽限期施加 EcoQoS、调度优先级与内存优先级三层染色。内置「能源之星强力 / 均衡默认 / 后台保护」三套方案，离电时可选自动切换能效模式、关闭 CPU 睿频、限制最大处理器性能、降 60Hz 与息屏节能。
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <strong>🛡️ 独立名单管理与全场景零扰</strong><br /><br />
+      独立维护白名单、黑名单、进程内存限额与内置微白名单逐项开关，支持 <code>*</code> / <code>?</code> 通配符、实时匹配预览、16 套场景预设包与剪贴板批量导入导出。自动枚举全设备播放/录音会话与全屏游戏，正确识别 UWP 前台应用与进程树。
+    </td>
+    <td width="50%" valign="top">
+      <strong>🔒 物理控载限额与 WSL2 释放</strong><br /><br />
+      默认采用无 OOM 崩溃的「物理控载」模式（Working Set 硬顶 + 达 88% 自动软回收 + 多进程总限额按比例分配），按需可切换至 Job Object 虚拟提交「严格硬顶」；支持仅对运行中的 WSL2 发行版主动释放 Linux 页缓存并紧缩 Hyper-V 内存气泡。
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <strong>📊 原生 Mica 控制台与 64×64 矢量托盘</strong><br /><br />
+      Direct3D 11 / Windows 11 Mica 原生主窗提供概览、进程、名单、日志、设置与关于六大视图；托盘区实时渲染 64×64 抗锯齿数字百分比与压力条，支持自定义刷新间隔与警告/危险色阈值、息屏零唤醒、亚克力悬浮面板、全局热键与静音系统通知。
+    </td>
+    <td width="50%" valign="top">
+      <strong>⚡ 免 UAC 开机自启与无损回滚</strong><br /><br />
+      通过进程内 Task Scheduler 2.0 COM 接口注册绑定当前用户 SID 的免 UAC 开机自启任务。所有被调优的进程优先级、电源模式、屏幕刷新率与限额均记入回滚账本，退出或触发 PanicGuard 时自动还原。
+    </td>
+  </tr>
+</table>
+
+## 技术栈与架构概览
+
+```mermaid
+flowchart LR
+  EVT["WinEvent 前台钩子 · 电源回调<br/>低内存内核事件 · 托盘与全局热键"] --> GOV["Governor 调度核心<br/>状态机 · 定时巡检 · 优雅取消"]
+  GOV --> SNAP["Snapshotter 系统快照<br/>NT 进程树 · 音频会话 · 全屏检测"]
+  SNAP --> REAP["Reaper 内存收割机<br/>9 项内核清理 · 反弹退避冷却"]
+  SNAP --> LED["Ledger 无损回滚账本<br/>EcoQoS / 优先级 / 离电配置还原"]
+  SNAP --> EXT["ExtGuard 扩展守护<br/>物理控载 / Job 硬顶 · WSL2 释放"]
+  GOV <--> UI["MyGo D3D11 / Mica 原生界面<br/>主控台 · 64×64 矢量托盘 · 悬浮面板"]
+  REAP & LED & EXT --> WIN["Win32 / NTDLL / COM 零 CGO 层"]
+```
+
+| 技术层 | 选型 | 说明 |
+| --- | --- | --- |
+| 核心语言与构建 | Go 1.27+（`CGO_ENABLED=0`） | 零 C/C++ 工具链依赖编译单文件 `soide.exe`，内嵌多尺寸图标、版本信息与管理员/PerMonitorV2 清单 |
+| 界面与渲染 | [`egoist/mygo`](https://github.com/egoist/mygo) `v0.11.0` | 原生 Direct3D 11 / Windows 11 Mica 与亚克力渲染，无 WebView 进程常驻开销 |
+| 系统与内核集成 | 纯 Go `syscall` + COM vtable | 直接调用 `ntdll`、`kernel32`、`powrprof`、WASAPI、Job Object 与 Task Scheduler 2.0 COM |
+| 持久化与日志 | 原子 JSON + 512 KB 滚动日志 | 临时文件落盘 + 重试重命名防损坏（损坏自动备份 `.corrupt`）；`soide.log` + `.old` 总占用 ≤ 1 MB |
+
+完整模块分层、并发模型与内核调用边界见 [技术架构](docs/ARCHITECTURE.md)。
+
+## 快速开始
+
+### 从源码构建
+
+**环境要求：** Windows 10 / 11 (x64) · Go 1.27+（仓库已内嵌预编译 `.syso` 资源与 `go.sum`，常规编译无需 Visual Studio 或 Windows SDK）
 
 ```powershell
-# 1. 编译单文件 dist\soide.exe（自动内嵌图标、版本信息、管理员与 PerMonitorV2 清单）
+# 推荐：一键编译单文件 dist\soide.exe（变更图标/清单/rc 时会自动或加 -RebuildRes 重建 .syso）
 powershell -ExecutionPolicy Bypass -File .\build.ps1
-# 或直接用 Go 编译（仓库已包含预编译 .syso 资源与 go.sum，无需任何额外工具）：
-go build -trimpath -ldflags="-s -w -H=windowsgui" -o dist\soide.exe ./cmd/soide
 
-# 2. 启动云母原生控制台与 48x48 SDF 抗锯齿数字托盘
+# 或直接使用 Go 编译
+go build -trimpath -ldflags="-s -w -H=windowsgui" -o dist\soide.exe ./cmd/soide
+```
+
+### 常用启动方式
+
+```powershell
+# 启动 Mica 原生控制台与 64×64 动态矢量数字托盘
 .\dist\soide.exe
 
-# 3. 静默驻留托盘启动（不创建 D3D11 窗口；开机 COM 自启默认使用此参数）
+# 静默驻留托盘启动（不创建主窗口；免 UAC 开机自启默认使用此参数）
 .\dist\soide.exe -minimized
 
-# 4. 终端命令行单次清理基准（自动挂载并重绑父终端标准流；加 -deep 可执行全 9 项深度清理）
+# 命令行单次清理基准（自动挂载父终端输出；附加 -deep 执行全 9 项深度清理）
 .\dist\soide.exe -once
 .\dist\soide.exe -once -deep
 
-# 5. 无界面后台守护模式（Enter 手动收割，Ctrl+C 无损回滚退出）
+# 无界面后台守护模式（Enter 手动收割，Ctrl+C 无损回滚退出）
 .\dist\soide.exe -headless
+
+# 输出版本与平台架构
+.\dist\soide.exe -version
 ```
 
-## 核心特性与稳定性保障
+> [!TIP]
+> 完整命令行参数（如 `-keep-dye`、`-exclude`、`-wait-pid`）、9 项清理说明与全部设置项详解，见 [使用指南](docs/GUIDE.md)。
 
-1. **9 项可配置内存清理 + 快速/深度/单项三模式（全面对标 Mem Reduct v3.5.2+）**：支持在设置页或托盘菜单自由勾选后台进程工作集、系统工作集（内核）、系统文件缓存、修改的文件缓存（卷级 `FlushFileBuffers` 刷盘）、低优系统缓存、全部待机缓存、待写入内存页、注册表缓存与合并重复内存页；托盘菜单支持任意单项立即清理；概览与悬浮面板实时展示已提交内存（页面文件）与系统文件缓存。
-2. **高自定义后台节能引擎（全面对标并增强 Energy Star X）**：支持「能源之星强力 / 均衡默认 / 温和保护」方案与独立微调——可选 `BelowNormal` 或 `IDLE` 调度优先级、可调高 CPU 保护门槛（`0%` 不限对标能源之星 X，或 `1%–50%` 保护后台编译）、可调后台定时巡检（HouseKeeping `10–300s`），并支持按进程树成组恢复与实时活动日志追踪。
-3. **独立「名单管理」列表系统（白名单 / 黑名单 / 内存限额 / 内置保护）**：支持 `*` / `?` 通配符与实时匹配预览、单条规则启用/停用、备注、白黑名单一键互转、从运行中进程快选、一键导入常用预设包、剪贴板批量导入导出（兼容 Energy Star X 名单格式），以及黑名单「仅后台 0 秒限速 / 前台也保持节能」策略与内置保护逐项开关。
-4. **原生 Windows 11 矢量托盘 + 亚克力悬浮面板 + 系统通知**：64×64 纯矢量数字托盘图标，支持自定义刷新间隔（1–30 秒，息屏零唤醒）与警告/危险标色阈值；窗口关闭驻留托盘时可选推送静音 Windows 系统通知反馈清理结果。
-5. **全设备音频与全屏游戏零扰（`audio.go` / `ntdll.go` / `snapshot.go`）**：枚举全部活跃播放设备与麦克风采集会话，正确解析 UWP 前台应用；内置覆盖系统组件、常见中文输入法、用户态代理/VPN 与桌面虚拟机的默认白名单。
-6. **进程内存限额与 WSL2 内存释放（`job.go` / `ext_guard.go`）**：支持为高占用进程设置提交内存上限，支持仅针对运行中的 WSL2 Linux 发行版一键释放缓存。
-7. **免 UAC 开机自启与便携配置（`privilege_task.go` / `config.go` / `logger.go`）**：进程内 Task Scheduler 2.0 COM 自启；优先读写程序同目录 `config.json` 与滚动日志 `soide.log`，目录只读时自动回退至 `%APPDATA%\Soide`。
+## 文档导航
+
+| 文档 | 内容覆盖 |
+| --- | --- |
+| [使用指南](docs/GUIDE.md) | 命令行参数、六大视图与托盘悬浮面板、9 项清理与三模式、节能方案、名单与限额、热键及故障排查 |
+| [技术架构](docs/ARCHITECTURE.md) | 目录与模块划分、事件驱动并发模型、内存收割与退避冷却、物理控载引擎、零扰保护及零 CGO 系统边界 |
+| [开发与构建](docs/DEVELOPMENT.md) | 环境准备、`build.ps1` 与 PE `.syso` 原理、应用图标更新脚本、测试分布与发版更新日志流程 |
+| [更新日志](CHANGELOG.md) | 版本发布索引与各版本变更正文（[Unreleased](changelog/unreleased/zh-CN.md) · [0.1.0](changelog/0.1.0/zh-CN.md)） |
+
+## 致谢
+
+- **命名灵感**：源自 r-906 的歌曲 *《削いで、》*。
+- **底层与开源组件**：[Go](https://go.dev/)（BSD-3-Clause）· [`egoist/mygo`](https://github.com/egoist/mygo)（MIT）· [Lucide Icons](https://lucide.dev/)（ISC）

@@ -54,7 +54,18 @@ func run() (exitCode int) {
 		TryAcquireMutex: winapi.TryAcquireInstanceMutex,
 	})
 	if lockErr != nil {
-		config.LogEarlyError("[Error] Another Soide instance (GUI or headless) is already running: %v", lockErr)
+		config.ReportInstanceLockError(
+			opts,
+			lockErr,
+			config.LogEarlyError,
+			func(line string) {
+				if f, err := config.NewRotatingLogWriter(config.LogPath()); err == nil && f != nil {
+					log.New(f, "", log.LstdFlags|log.Lmicroseconds).Println(line)
+					_ = f.Close()
+				}
+			},
+			winapi.ShowWarningMessageBox,
+		)
 		return 1
 	}
 	if !proceed {
@@ -91,6 +102,10 @@ func run() (exitCode int) {
 		snapshotter.SetRuntimeExclusions(config.ParseRuleLines(opts.ExcludeCSV))
 	}
 	ledger := engine.NewLedger()
+	ledger.SetPowerRollbackPath(config.PowerRollbackPath())
+	if rec, rem := ledger.RecoverOrphanedPowerState(logger); rec > 0 || rem > 0 {
+		logger.Printf("[Ledger] Startup power journal recovery: recovered=%d remaining=%d", rec, rem)
+	}
 	reaper := engine.NewReaper(snapshotter, ledger)
 	extGuard := engine.NewExtGuard(cfg.ProcessMemoryCapsMB)
 	defer reaper.Close()

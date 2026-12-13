@@ -72,8 +72,18 @@ func TestConfigNormalizeAndSaveRoundtrip(t *testing.T) {
 	if loaded.WSLThresholdMB != 1536 {
 		t.Fatalf("WSLThresholdMB = %v, want 1536", loaded.WSLThresholdMB)
 	}
-	if loaded.GlobalHotkey != "Ctrl+Alt+M" {
-		t.Fatalf("GlobalHotkey = %q, want Ctrl+Alt+M", loaded.GlobalHotkey)
+	if loaded.GlobalHotkey != "" {
+		t.Fatalf("GlobalHotkey = %q, want empty (disabled)", loaded.GlobalHotkey)
+	}
+	if Default().GlobalHotkey != "Ctrl+Alt+M" {
+		t.Fatalf("Default().GlobalHotkey = %q, want Ctrl+Alt+M", Default().GlobalHotkey)
+	}
+	omittedHotkeyPath := filepath.Join(t.TempDir(), "omitted_hotkey.json")
+	if err := os.WriteFile(omittedHotkeyPath, []byte(`{"ac_background_eco": false}`), 0644); err != nil {
+		t.Fatalf("WriteFile omitted_hotkey.json failed: %v", err)
+	}
+	if omittedLoaded := Load(omittedHotkeyPath); omittedLoaded.GlobalHotkey != "Ctrl+Alt+M" {
+		t.Fatalf("omitted global_hotkey loaded as %q, want default Ctrl+Alt+M", omittedLoaded.GlobalHotkey)
 	}
 	if loaded.AutoCleanIntervalMin != 1440 {
 		t.Fatalf("AutoCleanIntervalMin = %d, want 1440", loaded.AutoCleanIntervalMin)

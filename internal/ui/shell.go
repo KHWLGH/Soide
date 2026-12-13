@@ -2000,7 +2000,7 @@ func (s *Shell) view(c *ui.Context) {
 		ui.Column(c).Width(204).Shrink(0).FillHeight().Padding(0, 10, 14, 10).Children(func() {
 			// Brand title strip (draggable)
 			ui.Row(c).Height(headerH).Shrink(0).Padding(0, 8).AlignItems(ui.Center).Gap(8).DragWindow().Children(func() {
-				ui.Icon(c, icoBrand).Size(20, 20).TextColor(t.Accent)
+				renderBrandIcon(c, 22, 5)
 				ui.Text(c, "Soide").FontSize(15).Bold()
 				ui.Text(c, config.AppVersion).FontSize(11).TextColor(t.TextMuted)
 			})
@@ -2111,10 +2111,14 @@ func (s *Shell) view(c *ui.Context) {
 			if busy {
 				reapLabel = "清理中..."
 			}
+			quickTip := "快速清理"
+			if s.cfg.GlobalHotkey != "" {
+				quickTip = fmt.Sprintf("快速清理 (%s)", s.cfg.GlobalHotkey)
+			}
 			ui.Column(c).Gap(6).Children(func() {
 				if primaryIconButton(c, icoZap, reapLabel, busy).
 					FillWidth().
-					Tooltip(fmt.Sprintf("快速清理 (%s)", s.cfg.GlobalHotkey)).
+					Tooltip(quickTip).
 					Clicked() {
 					s.TriggerQuickReapAsync()
 				}
