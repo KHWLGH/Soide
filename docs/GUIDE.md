@@ -67,12 +67,50 @@ Soide 默认以 `windowsgui` 无黑框方式构建；使用命令行参数（`-o
 5. **设置**：集中配置托盘与通知、后台节能与离电省电、9 项清理区域与自动清理策略、ISLC / WSL2 守护、开机自启与全局热键。
 6. **关于**：展示版本与运行时信息、权限状态（管理员/标准权限）、物理内存容量、一键复制诊断信息，以及快捷打开 `config.json` 与 `soide.log` 所在目录。
 
+<table>
+  <tr>
+    <td width="50%" align="center">
+      <img src="images/overview.png" alt="概览（浅色）" /><br />
+      <sub>概览（浅色）</sub>
+    </td>
+    <td width="50%" align="center">
+      <img src="images/overview-dark.png" alt="概览（深色）" /><br />
+      <sub>概览（深色）</sub>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" align="center">
+      <img src="images/process.png" alt="进程管理" /><br />
+      <sub>进程管理与右键快捷操作</sub>
+    </td>
+    <td width="50%" align="center">
+      <img src="images/log.png" alt="活动日志" /><br />
+      <sub>实时活动日志（按类型筛选与检索）</sub>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" align="center">
+      <img src="images/settings.png" alt="设置" /><br />
+      <sub>设置（常规、托盘与电源节能方案）</sub>
+    </td>
+    <td width="50%" align="center">
+      <img src="images/about.png" alt="关于" /><br />
+      <sub>关于与一键复制诊断信息</sub>
+    </td>
+  </tr>
+</table>
+
 ### 动态矢量托盘与亚克力悬浮面板
 
 - **64×64 实时矢量数字托盘**：自动适配 Windows 10/11 浅色与深色任务栏，显示当前内存使用百分比（`0`–`99`）与底部压力条；颜色按电源状态与阈值自动变化（插电正常为蓝色、离电省电为翠绿色、达到警告阈值为琥珀色、达到危险阈值为珊瑚红）。
 - **息屏零唤醒**：检测到显示器熄屏后自动冻结托盘与界面定时刷新，避免后台无效唤醒。
 - **自定义点击动作**：可在设置中分别配置托盘左键（默认打开亚克力悬浮面板）与中键（默认触发快速清理）动作，可选：`悬浮面板`、`打开主窗口`、`快速清理`、`深度清理`、`暂停/恢复自动优化`、`无动作`。
 - **右键原生菜单**：提供快速清理、深度清理、9 项单项立即清理、快速清理项目勾选、后台节能/离电省电快捷开关、临时暂停（指定时长）及打开主窗/关于/退出。
+
+<p align="center">
+  <img src="images/tray-flyout.png" width="320" alt="托盘快捷悬浮面板（浅色）" />&nbsp;&nbsp;&nbsp;
+  <img src="images/tray-flyout-dark.png" width="320" alt="托盘快捷悬浮面板（深色）" />
+</p>
 
 ---
 
@@ -151,6 +189,19 @@ Soide 默认以 `windowsgui` 无黑框方式构建；使用命令行参数（`-o
 
 支持通过「从剪贴板粘贴导入 / 复制列表到剪贴板」批量迁移规则（兼容多行、逗号分隔及 `//` 注释，兼容 Energy Star X 名单格式）。
 
+<table>
+  <tr>
+    <td width="50%" align="center">
+      <img src="images/rules.png" alt="白名单与通配符规则管理" /><br />
+      <sub>独立名单管理（通配符、实时命中预览与黑白互转）</sub>
+    </td>
+    <td width="50%" align="center">
+      <img src="images/preset-center.png" alt="16 套场景规则预设中心" /><br />
+      <sub>规则预设中心（按场景分组与本机运行筛选）</sub>
+    </td>
+  </tr>
+</table>
+
 ---
 
 ## 进程内存限额（物理控载 vs 严格硬顶）
@@ -163,6 +214,10 @@ Soide 提供两种限额执行模式（配置键 `memory_cap_mode`），并支�
 | **严格硬顶** | `hard_commit` | 物理控载 + 匿名 Windows Job Object `ProcessMemoryLimit` 虚拟提交硬上限 | 严格阻止目标进程申请超过上限的虚拟提交内存，可能触发目标进程自身 OOM 退出，仅建议用于明确存在泄漏且可容忍重启的脚本/子进程 |
 
 - **多进程总限额聚合**：开启时，对于 Chrome / Edge / Electron 等同名多进程应用，Soide 会按各子进程实时占用权重动态分配单 PID 预算，使整组应用合计物理占用受控于设定限额。
+
+<p align="center">
+  <img src="images/rules-caps.png" width="760" alt="物理控载与多进程合计内存限额" />
+</p>
 
 ---
 

@@ -16,6 +16,7 @@
   </p>
 
   <p>
+    <a href="#界面预览">界面预览</a> ·
     <a href="#核心功能">核心功能</a> ·
     <a href="#技术栈与架构概览">技术架构</a> ·
     <a href="#快速开始">快速开始</a> ·
@@ -34,6 +35,46 @@
 
 > [!NOTE]
 > 默认便携运行：优先读写程序同目录的 `config.json` 与滚动日志 `soide.log`；当安装目录只读时自动回退至 `%APPDATA%\Soide`。
+
+## 界面预览
+
+> 以下截图由项目内置的 `egoist/mygo` 无头软件渲染引擎以 2× HiDPI 导出（实际在 Windows 11 桌面运行时主窗口与托盘面板会叠加原生 Mica / 亚克力透明材质）。
+
+<table>
+  <tr>
+    <td width="50%" align="center">
+      <img src="docs/images/overview.png" alt="Soide 主控台 · 概览（浅色模式）" /><br />
+      <sub><strong>概览（浅色模式）</strong> · 实时内存趋势、P0–P7 待机分布与 WSL2 释放</sub>
+    </td>
+    <td width="50%" align="center">
+      <img src="docs/images/overview-dark.png" alt="Soide 主控台 · 概览（深色模式）" /><br />
+      <sub><strong>概览（深色模式）</strong> · 自适应 Windows 深浅外观与快捷电源切换</sub>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" align="center">
+      <img src="docs/images/process.png" alt="Soide 进程管理与节能状态" /><br />
+      <sub><strong>进程监控</strong> · 前台 / 音频 / 黑白名单 / 节能状态与物理控载告警</sub>
+    </td>
+    <td width="50%" align="center">
+      <img src="docs/images/rules-caps.png" alt="Soide 物理控载内存限额" /><br />
+      <sub><strong>物理控载限额</strong> · 无 OOM 工作集上限与多进程合计预算</sub>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" align="center">
+      <img src="docs/images/preset-center.png" alt="Soide 规则预设中心" /><br />
+      <sub><strong>规则预设中心</strong> · 16 套场景预设包与本机运行进程智能筛选</sub>
+    </td>
+    <td width="50%" align="center">
+      <img src="docs/images/tray-flyout.png" width="46%" alt="Soide 托盘悬浮面板（浅色）" />&nbsp;
+      <img src="docs/images/tray-flyout-dark.png" width="46%" alt="Soide 托盘悬浮面板（深色）" /><br />
+      <sub><strong>托盘快捷悬浮面板</strong> · 电量功耗读数、电源模式、一键清理与内存前三</sub>
+    </td>
+  </tr>
+</table>
+
+> 更多界面截图（名单管理、实时活动日志、设置与关于页）见 [使用指南](docs/GUIDE.md#界面导览与系统托盘)。
 
 ## 核心功能
 

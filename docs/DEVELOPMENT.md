@@ -74,6 +74,17 @@ powershell -ExecutionPolicy Bypass -File .\build.ps1 -RebuildRes
 
 若仅需重新根据当前 `resources/icon.png` 生成 `cmd/soide/soide.ico`，直接运行 `go run ./scripts/genicon.go` 即可。
 
+### 无头渲染导出文档截图
+
+文档中 [`docs/images/`](images/) 下的 2× HiDPI 界面截图由 [`internal/ui/showcase_test.go`](../internal/ui/showcase_test.go) 中的无头软件渲染用例自动生成（常规 `go test` 默认跳过，不修改文档资产）。界面排版或文案更新后，可一键重新导出全套浅/深色截图：
+
+```powershell
+$env:CGO_ENABLED = "0"
+$env:SOIDE_SHOWCASE_DIR = (Join-Path (Get-Location).Path "docs\images")
+go test -v -count=1 -run "^TestExportDocsShowcase$" ./internal/ui
+Remove-Item Env:SOIDE_SHOWCASE_DIR
+```
+
 ---
 
 ## 测试分布与真机验收边界
