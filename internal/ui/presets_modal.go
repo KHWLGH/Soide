@@ -5,7 +5,7 @@ package ui
 import (
 	"fmt"
 	"strings"
-	"veilmem/internal/config"
+	"soide/internal/config"
 
 	"github.com/egoist/mygo/ui"
 )

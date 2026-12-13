@@ -13,9 +13,9 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
-	"veilmem/internal/config"
-	"veilmem/internal/engine"
-	"veilmem/internal/winapi"
+	"soide/internal/config"
+	"soide/internal/engine"
+	"soide/internal/winapi"
 
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
@@ -215,7 +215,7 @@ func TestShellViewsRenderAcrossAllTabs(t *testing.T) {
 	s.displayHz = 120
 	s.intervalMinEdit = "45"
 
-	dumpDir := os.Getenv("VEILMEM_DUMP_DIR")
+	dumpDir := os.Getenv("SOIDE_DUMP_DIR")
 	tabNames := []string{"overview", "process", "rules", "log", "settings", "about"}
 
 	// Test Tray Flyout popover rendering + verify ALL 3 dropdown menus open strictly without covering buttons
@@ -270,8 +270,8 @@ func TestShellViewsRenderAcrossAllTabs(t *testing.T) {
 		for _, tab := range []int{0, 1, 2, 3, 4, 5} {
 			s.activeTab = tab
 			tt := ui.NewTester(s.view, size[0], size[1])
-			if !tt.HasText("VeilMem") || !tt.HasText(AppVersion) {
-				t.Fatalf("tab=%d size=%v missing brand title or version %s", tab, size, AppVersion)
+			if !tt.HasText("Soide") || !tt.HasText(config.AppVersion) {
+				t.Fatalf("tab=%d size=%v missing brand title or version %s", tab, size, config.AppVersion)
 			}
 			if dumpDir != "" && size[0] == 980 {
 				if img := tt.Image(); img != nil {
@@ -805,7 +805,7 @@ func TestAsyncOffUIThreadAutostartTrimAndFlyoutErrors(t *testing.T) {
 	oldLogPath := resolveLogPath
 	tmpDir := t.TempDir()
 	resolveDataDir = func() string { return tmpDir }
-	resolveLogPath = func() string { return filepath.Join(tmpDir, "veilmem.log") }
+	resolveLogPath = func() string { return filepath.Join(tmpDir, "soide.log") }
 	t.Cleanup(func() {
 		resolveDataDir = oldDataDir
 		resolveLogPath = oldLogPath
@@ -957,7 +957,7 @@ func TestAboutAndSettingsUseCachedLogAndConfigPaths(t *testing.T) {
 	if dataCalls.Load() != 1 || logCalls.Load() != 1 {
 		t.Fatalf("expected resolver calls == (1,1) after empty cfgPath NewShell, got (%d,%d)", dataCalls.Load(), logCalls.Load())
 	}
-	if s2.cfgDir != wantDir || s2.logPath != filepath.Join(wantDir, "veilmem.log") {
+	if s2.cfgDir != wantDir || s2.logPath != filepath.Join(wantDir, "soide.log") {
 		t.Fatalf("fallback cached paths mismatch: cfgDir=%q logPath=%q", s2.cfgDir, s2.logPath)
 	}
 	s2.setActiveTab(5)
@@ -1121,7 +1121,7 @@ func TestSaveConfigErrorNotifiesWhenWindowClosedAndRelaunchInvalidates(t *testin
 	s.invalidateWinHook = func() {
 		invCalls.Add(1)
 	}
-	s.exePath = `C:\veilmem.exe`
+	s.exePath = `C:\soide.exe`
 	s.relaunchElevatedHook = func(exePath, args string) error {
 		return errors.New("uac cancelled")
 	}
@@ -1138,5 +1138,71 @@ func TestSaveConfigErrorNotifiesWhenWindowClosedAndRelaunchInvalidates(t *testin
 	s.RelaunchAsAdmin()
 	if !strings.Contains(s.pendingToast, "无法定位当前程序路径") || invCalls.Load() != 2 {
 		t.Fatalf("empty exePath branch failed: toast=%q invCalls=%d", s.pendingToast, invCalls.Load())
+	}
+}
+
+func TestTriggerWSLReliefAsyncNoRaceAndAutostartBusyReset(t *testing.T) {
+	cfg := config.Default()
+	cfg.WSLThresholdMB = 2048
+	s := newTestShell(t, cfg)
+
+	// 1. TriggerWSLReliefAsync passes snapshotted threshold off UI thread without racy uiRunner capture.
+	var hookedThresh float64
+	var hookedCalls atomic.Int32
+	notifyCh := make(chan string, 1)
+	s.uiRunner = func(fn func()) {
+		go fn()
+	}
+	s.wslReliefHook = func(onBattery bool, thresholdMB float64) (float64, bool, error) {
+		hookedCalls.Add(1)
+		hookedThresh = thresholdMB
+		return 256, true, nil
+	}
+	s.notifyDesktopHook = func(title, body string, isAuto bool) {
+		notifyCh <- title + ": " + body
+	}
+
+	s.TriggerWSLReliefAsync()
+	// Mutating s.cfg.WSLThresholdMB right after calling TriggerWSLReliefAsync must not affect in-flight value.
+	s.cfg.WSLThresholdMB = 4096
+
+	select {
+	case note := <-notifyCh:
+		if !strings.Contains(note, "256 MB") {
+			t.Fatalf("unexpected WSL relief notification: %q", note)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for TriggerWSLReliefAsync completion notification")
+	}
+	if hookedCalls.Load() != 1 || hookedThresh != 2048 {
+		t.Fatalf("wslReliefHook calls=%d thresh=%.0f, want 1 and 2048", hookedCalls.Load(), hookedThresh)
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for s.wslBusy.Load() {
+		if time.Now().After(deadline) {
+			t.Fatal("wslBusy remained true after TriggerWSLReliefAsync completed")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	// 2. Dropping runOnUI callback during shutdown must still reset autostartBusy.
+	s.uiRunner = func(func()) {}
+	taskDone := make(chan struct{})
+	s.setAutostartTask = func(enable bool, exePath string) error {
+		close(taskDone)
+		return nil
+	}
+	s.setAutostartAsync(true)
+	select {
+	case <-taskDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("setAutostartAsync did not invoke setAutostartTask")
+	}
+	deadline = time.Now().Add(2 * time.Second)
+	for s.autostartBusy.Load() {
+		if time.Now().After(deadline) {
+			t.Fatal("autostartBusy stayed stuck true when uiRunner dropped callback")
+		}
+		time.Sleep(5 * time.Millisecond)
 	}
 }

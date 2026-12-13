@@ -8,8 +8,8 @@ import (
 	"sort"
 	"strconv"
 	"strings"
-	"veilmem/internal/config"
-	"veilmem/internal/engine"
+	"soide/internal/config"
+	"soide/internal/engine"
 
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"

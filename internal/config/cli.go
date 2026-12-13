@@ -6,17 +6,19 @@ import (
 	"bytes"
 	"errors"
 	"flag"
+	"fmt"
 	"io"
 	"log"
 	"os"
 	"runtime/debug"
 )
 
-// SingleDaemonMutexName provides mutual exclusion between GUI and headless VeilMem daemons.
-const SingleDaemonMutexName = `Local\VeilMemSingleDaemon`
+// SingleDaemonMutexName provides mutual exclusion between GUI and headless Soide daemons.
+const SingleDaemonMutexName = `Local\SoideSingleDaemon`
 
-// CLIOptions captures parsed VeilMem command-line options.
+// CLIOptions captures parsed Soide command-line options.
 type CLIOptions struct {
+	Version    bool
 	Once       bool
 	Deep       bool
 	KeepDye    bool
@@ -26,19 +28,20 @@ type CLIOptions struct {
 	ExcludeCSV string
 }
 
-// ParseCLIFlags parses VeilMem CLI arguments with flag.ContinueOnError so the caller can
+// ParseCLIFlags parses Soide CLI arguments with flag.ContinueOnError so the caller can
 // attach a parent console before writing flag errors or help text.
 func ParseCLIFlags(args []string) (CLIOptions, string, int, error) {
 	var opts CLIOptions
 	var out bytes.Buffer
-	fs := flag.NewFlagSet("veilmem", flag.ContinueOnError)
+	fs := flag.NewFlagSet("soide", flag.ContinueOnError)
 	fs.SetOutput(&out)
+	fs.BoolVar(&opts.Version, "version", false, "Print Soide version and exit")
 	fs.BoolVar(&opts.Once, "once", false, "Run a single memory reap benchmark and exit")
 	fs.BoolVar(&opts.Deep, "deep", false, "With -once, run full 9-area Deep Clean (includes Modified + Full Standby)")
 	fs.BoolVar(&opts.KeepDye, "keep-dye", false, "With -once, leave background Priority=1/BelowNormal/EcoQoS active on exit")
 	fs.BoolVar(&opts.Headless, "headless", false, "Run headless console daemon without starting MyGo UI/tray")
 	fs.BoolVar(&opts.Minimized, "minimized", false, "Start silently in system tray without opening the Mica window")
-	fs.UintVar(&opts.WaitPID, "wait-pid", 0, "Wait for a previous VeilMem PID to exit before acquiring the single-instance lock")
+	fs.UintVar(&opts.WaitPID, "wait-pid", 0, "Wait for a previous Soide PID to exit before acquiring the single-instance lock")
 	fs.StringVar(&opts.ExcludeCSV, "exclude", "", "Additional comma-separated process names to exempt")
 	if err := fs.Parse(args); err != nil {
 		code := 2
@@ -50,7 +53,12 @@ func ParseCLIFlags(args []string) (CLIOptions, string, int, error) {
 	return opts, out.String(), 0, nil
 }
 
-// WriteFlagResult attaches the parent console before reading stderr and writing flag output.
+// FormatVersionString formats the CLI -version output line.
+func FormatVersionString(version, goos, goarch string) string {
+	return fmt.Sprintf("Soide v%s (%s/%s)\n", version, goos, goarch)
+}
+
+// WriteFlagResult attaches the parent console before reading stderr/stdout and writing flag output.
 func WriteFlagResult(flagOut string, flagCode int, attachParent func() bool, getErrOut func() io.Writer) int {
 	attachParent()
 	if flagOut != "" && getErrOut != nil {
@@ -80,7 +88,7 @@ type InstanceLockOps struct {
 // AcquireInstanceLocks enforces single-instance GUI forwarding and GUI/-headless mutual exclusion.
 func AcquireInstanceLocks(opts CLIOptions, ops InstanceLockOps) (uintptr, bool, error) {
 	if !opts.Once && !opts.Headless {
-		ops.SetAppName("VeilMem")
+		ops.SetAppName("Soide")
 		if !ops.RequestGUILock() {
 			return 0, false, nil
 		}

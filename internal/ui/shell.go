@@ -15,9 +15,9 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
-	"veilmem/internal/config"
-	"veilmem/internal/engine"
-	"veilmem/internal/winapi"
+	"soide/internal/config"
+	"soide/internal/engine"
+	"soide/internal/winapi"
 
 	"github.com/egoist/mygo"
 	_ "github.com/egoist/mygo/locales/zh-Hans"
@@ -25,7 +25,6 @@ import (
 )
 
 const (
-	AppVersion     = "0.1.0"
 	historyRingLen = 48
 )
 
@@ -170,6 +169,7 @@ type Shell struct {
 	notifyDesktopHook    func(title, body string, isAuto bool)
 	activeRuleCapMBHook  func(key engine.ProcKey) (int, int)
 	invalidateWinHook    func()
+	wslReliefHook        func(onBattery bool, thresholdMB float64) (float64, bool, error)
 
 	// View state (read/mutated strictly on MyGo main thread)
 	activeTab          int // 0=概览, 1=进程, 2=名单, 3=日志, 4=设置
@@ -271,7 +271,7 @@ func NewShell(
 	var logPath string
 	if cfgDir == "" || cfgDir == "." {
 		cfgDir = resolveDataDir()
-		logPath = filepath.Join(cfgDir, "veilmem.log")
+		logPath = filepath.Join(cfgDir, "soide.log")
 	} else {
 		logPath = resolveLogPath()
 	}
@@ -428,7 +428,7 @@ func (s *Shell) saveConfigOrToast() bool {
 				s.pendingFlyoutToast = msg
 				s.invalidateFlyout()
 			}
-			s.notifyUser("VeilMem · 配置保存失败", msg, false)
+			s.notifyUser("Soide · 配置保存失败", msg, false)
 		}
 		return false
 	}
@@ -459,7 +459,7 @@ func (s *Shell) notifyUser(title, body string, isAuto bool) {
 		return
 	}
 	n := mygo.NewNotification(mygo.NotificationOptions{
-		ID:     "veilmem-status",
+		ID:     "soide-status",
 		Title:  title,
 		Body:   body,
 		Silent: s.cfg.NotifySilent,
@@ -469,7 +469,7 @@ func (s *Shell) notifyUser(title, body string, isAuto bool) {
 }
 
 func (s *Shell) Run(forceMinimized bool) error {
-	mygo.App.SetName("VeilMem")
+	mygo.App.SetName("Soide")
 	if !mygo.App.RequestSingleInstanceLock() {
 		return nil
 	}
@@ -554,7 +554,7 @@ func (s *Shell) Run(forceMinimized bool) error {
 					return
 				}
 				s.updateTrayAppearance(true)
-				s.notifyUser("VeilMem · "+rep.DisplayLabel(), formatCompactReapSummary(rep), true)
+				s.notifyUser("Soide · "+rep.DisplayLabel(), formatCompactReapSummary(rep), true)
 			})
 		}()
 	})
@@ -641,7 +641,7 @@ func (s *Shell) OpenOrFocusConsole() {
 	}
 
 	win := mygo.NewWindow(mygo.WindowOptions{
-		Title:          "VeilMem",
+		Title:          "Soide",
 		Width:          980,
 		Height:         640,
 		MinWidth:       860,
@@ -753,9 +753,9 @@ func (s *Shell) runReapAsync(deep bool, singleLabel string, singleAreas *config.
 			s.applyTelemetrySample(sample, winOpen && s.activeTab == 1, flyOpen)
 			s.updateTrayAppearance(true)
 			if err != nil {
-				s.notifyUser("VeilMem · 清理失败", fmt.Sprintf("清理失败: %v", err), false)
+				s.notifyUser("Soide · 清理失败", fmt.Sprintf("清理失败: %v", err), false)
 			} else if rep != nil {
-				s.notifyUser("VeilMem · "+rep.DisplayLabel(), formatReapToast(rep), false)
+				s.notifyUser("Soide · "+rep.DisplayLabel(), formatReapToast(rep), false)
 			}
 			s.invalidateWindow()
 			s.invalidateFlyout()
@@ -805,24 +805,26 @@ func (s *Shell) TriggerWSLReliefAsync() {
 		return
 	}
 	wslThresh := s.cfg.WSLThresholdMB
-	ps := s.gov.CurrentPowerState()
-	onBat := ps.OnBattery || ps.BatterySaverOn
-	if s.uiRunner != nil || mygo.App.IsReady() {
-		s.runOnUI(func() {
-			wslThresh = s.cfg.WSLThresholdMB
-			curPS := s.gov.CurrentPowerState()
-			onBat = curPS.OnBattery || curPS.BatterySaverOn
-		})
-	}
 
-	go func() {
+	go func(thresh float64) {
 		defer s.wslBusy.Store(false)
 		defer func() {
 			if r := recover(); r != nil {
 				s.logf("[PanicGuard] WSLRelief panicked (%v):\n%s", r, string(debug.Stack()))
 			}
 		}()
-		freedMB, executed, err := s.extGuard.ReliefWSL2Cache(s.snapshotter, nil, true, onBat, wslThresh)
+		ps := s.gov.CurrentPowerState()
+		onBat := ps.OnBattery || ps.BatterySaverOn
+		var (
+			freedMB  float64
+			executed bool
+			err      error
+		)
+		if s.wslReliefHook != nil {
+			freedMB, executed, err = s.wslReliefHook(onBat, thresh)
+		} else {
+			freedMB, executed, err = s.extGuard.ReliefWSL2Cache(s.snapshotter, nil, true, onBat, thresh)
+		}
 		sample := s.collectTelemetrySample(s.hasOpenWindow() && s.activeTabAtomic.Load() == 1)
 
 		s.runOnUI(func() {
@@ -834,14 +836,14 @@ func (s *Shell) TriggerWSLReliefAsync() {
 			s.applyTelemetrySample(sample, winOpen && s.activeTab == 1, flyOpen)
 			s.updateTrayAppearance(true)
 			if err != nil {
-				s.notifyUser("VeilMem · WSL2", err.Error(), false)
+				s.notifyUser("Soide · WSL2", err.Error(), false)
 			} else if executed {
-				s.notifyUser("VeilMem · WSL2 内存释放", fmt.Sprintf("已释放 WSL2 内存约 %.0f MB", freedMB), false)
+				s.notifyUser("Soide · WSL2 内存释放", fmt.Sprintf("已释放 WSL2 内存约 %.0f MB", freedMB), false)
 			}
 			s.invalidateWindow()
 			s.invalidateFlyout()
 		})
-	}()
+	}(wslThresh)
 }
 
 func (s *Shell) initSystemTray() {
@@ -849,7 +851,7 @@ func (s *Shell) initSystemTray() {
 	ps := s.gov.CurrentPowerState()
 
 	tray, err := mygo.NewTray(mygo.TrayOptions{
-		ID:      "veilmem-main",
+		ID:      "soide-main",
 		Icon:    RenderDynamicTrayPNGWithThresholds(true, int(ms.MemoryLoad), ps.OnBattery || ps.BatterySaverOn, s.cfg.TrayWarnPct, s.cfg.TrayDangerPct),
 		ToolTip: s.buildTrayTooltip(ms, ps),
 	})
@@ -906,9 +908,9 @@ func (s *Shell) executeTrayAction(action string) {
 	case config.TrayActionTogglePause:
 		nowPaused := s.gov.TogglePauseFor(30 * time.Minute)
 		if nowPaused {
-			s.notifyUser("VeilMem", "已暂停自动优化 30 分钟", false)
+			s.notifyUser("Soide", "已暂停自动优化 30 分钟", false)
 		} else {
-			s.notifyUser("VeilMem", "已恢复自动优化", false)
+			s.notifyUser("Soide", "已恢复自动优化", false)
 		}
 		s.updateTrayAppearance(true)
 		s.invalidateWindow()
@@ -937,7 +939,7 @@ func (s *Shell) buildTrayContextMenu() *mygo.Menu {
 				s.updateTrayAppearance(true)
 			}
 			if toast != "" {
-				s.notifyUser("VeilMem", toast, false)
+				s.notifyUser("Soide", toast, false)
 			}
 			s.invalidateWindow()
 			s.invalidateFlyout()
@@ -1307,7 +1309,7 @@ func (s *Shell) buildTrayContextMenu() *mygo.Menu {
 			Icon:  menuIconFor(pauseIcon),
 			Click: func(*mygo.MenuItem, *mygo.Window) {
 				s.gov.TogglePauseFor(30 * time.Minute)
-				s.notifyUser("VeilMem", "已恢复自动优化", false)
+				s.notifyUser("Soide", "已恢复自动优化", false)
 				s.updateTrayAppearance(true)
 				s.invalidateWindow()
 				s.invalidateFlyout()
@@ -1321,7 +1323,7 @@ func (s *Shell) buildTrayContextMenu() *mygo.Menu {
 				Label: lbl,
 				Click: func(*mygo.MenuItem, *mygo.Window) {
 					s.gov.TogglePauseFor(dur)
-					s.notifyUser("VeilMem", "已"+lbl, false)
+					s.notifyUser("Soide", "已"+lbl, false)
 					s.updateTrayAppearance(true)
 					s.invalidateWindow()
 					s.invalidateFlyout()
@@ -1346,7 +1348,7 @@ func (s *Shell) buildTrayContextMenu() *mygo.Menu {
 		pauseMenuItem,
 		mygo.Separator(),
 		&mygo.MenuItem{
-			Label: "关于 VeilMem",
+			Label: "关于 Soide",
 			Icon:  menuIconFor(icoInfo),
 			Click: func(*mygo.MenuItem, *mygo.Window) {
 				s.setActiveTab(5)
@@ -1354,7 +1356,7 @@ func (s *Shell) buildTrayContextMenu() *mygo.Menu {
 			},
 		},
 		&mygo.MenuItem{
-			Label: "退出 VeilMem",
+			Label: "退出 Soide",
 			Icon:  menuIconFor(icoPower),
 			Click: func(*mygo.MenuItem, *mygo.Window) {
 				s.RequestQuit()
@@ -1366,7 +1368,10 @@ func (s *Shell) buildTrayContextMenu() *mygo.Menu {
 }
 
 func (s *Shell) updateTrayAppearance(force bool) {
-	if s.tray == nil {
+	s.mu.Lock()
+	tray := s.tray
+	s.mu.Unlock()
+	if tray == nil {
 		return
 	}
 	ps := s.gov.CurrentPowerState()
@@ -1396,9 +1401,9 @@ func (s *Shell) updateTrayAppearance(force bool) {
 	s.lastTrayWarn = s.cfg.TrayWarnPct
 	s.lastTrayDanger = s.cfg.TrayDangerPct
 
-	dark := s.tray.Dark()
-	_ = s.tray.SetIcon(RenderDynamicTrayPNGWithThresholds(dark, pct, onBat, s.cfg.TrayWarnPct, s.cfg.TrayDangerPct), false)
-	s.tray.SetToolTip(s.buildTrayTooltip(ms, ps))
+	dark := tray.Dark()
+	_ = tray.SetIcon(RenderDynamicTrayPNGWithThresholds(dark, pct, onBat, s.cfg.TrayWarnPct, s.cfg.TrayDangerPct), false)
+	tray.SetToolTip(s.buildTrayTooltip(ms, ps))
 }
 
 func (s *Shell) buildTrayTooltip(ms winapi.MemoryStatusEx, ps winapi.PowerStateSnapshot) string {
@@ -1418,7 +1423,7 @@ func (s *Shell) buildTrayTooltip(ms winapi.MemoryStatusEx, ps winapi.PowerStateS
 	if paused, _ := s.gov.IsPaused(); paused {
 		mode += "（已暂停）"
 	}
-	return fmt.Sprintf("VeilMem：内存 %d%%，已提交 %d%%，可用 %.1f GB（%s）",
+	return fmt.Sprintf("Soide：内存 %d%%，已提交 %d%%，可用 %.1f GB（%s）",
 		ms.MemoryLoad, commitPct, availGB, mode)
 }
 
@@ -1511,9 +1516,9 @@ func (s *Shell) setAutostartAsync(target bool) {
 	s.autostartErr = ""
 	exe := s.exePath
 	go func() {
+		defer s.autostartBusy.Store(false)
 		err := s.applyAutostartTask(target, exe)
 		s.runOnUI(func() {
-			defer s.autostartBusy.Store(false)
 			if s.explicitQuit.Load() {
 				return
 			}
@@ -1996,8 +2001,8 @@ func (s *Shell) view(c *ui.Context) {
 			// Brand title strip (draggable)
 			ui.Row(c).Height(headerH).Shrink(0).Padding(0, 8).AlignItems(ui.Center).Gap(8).DragWindow().Children(func() {
 				ui.Icon(c, icoBrand).Size(20, 20).TextColor(t.Accent)
-				ui.Text(c, "VeilMem").FontSize(15).Bold()
-				ui.Text(c, AppVersion).FontSize(11).TextColor(t.TextMuted)
+				ui.Text(c, "Soide").FontSize(15).Bold()
+				ui.Text(c, config.AppVersion).FontSize(11).TextColor(t.TextMuted)
 			})
 
 			ui.Box(c).Height(6).Shrink(0)

@@ -249,7 +249,7 @@ func PortablePath() string {
 
 // LogPath returns the rolling diagnostic log file path beside config.json.
 func LogPath() string {
-	return filepath.Join(DataDir(), "veilmem.log")
+	return filepath.Join(DataDir(), "soide.log")
 }
 
 const maxGraceSeconds = 86400.0
@@ -269,7 +269,7 @@ var (
 )
 
 // DataDir prefers the portable executable directory when writable, and automatically falls back
-// to %APPDATA%\VeilMem when installed in a read-only folder (e.g. Program Files without elevation).
+// to %APPDATA%\Soide when installed in a read-only folder (e.g. Program Files without elevation).
 // Resolution is cached after the first call so repeated callers never probe the filesystem.
 func DataDir() string {
 	dataDirOnce.Do(func() {
@@ -287,7 +287,7 @@ func computeDataDir() string {
 		}
 	}
 	if appData, err := os.UserConfigDir(); err == nil && appData != "" {
-		dir := filepath.Join(appData, "VeilMem")
+		dir := filepath.Join(appData, "Soide")
 		if os.MkdirAll(dir, 0755) == nil {
 			return dir
 		}
@@ -299,7 +299,7 @@ func isDirWritable(dir string) bool {
 	if dir == "" {
 		return false
 	}
-	f, err := os.CreateTemp(dir, ".veilmem_write_probe_*")
+	f, err := os.CreateTemp(dir, ".soide_write_probe_*")
 	if err != nil {
 		return false
 	}
@@ -380,7 +380,7 @@ func (c *Config) Save(path string) error {
 	if err != nil {
 		return err
 	}
-	tmpFile, err := os.CreateTemp(dir, ".veilmem-config-*.tmp")
+	tmpFile, err := os.CreateTemp(dir, ".soide-config-*.tmp")
 	if err != nil {
 		return err
 	}

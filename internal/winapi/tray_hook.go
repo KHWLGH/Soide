@@ -12,7 +12,7 @@ const (
 	wmNCDestroy      = 0x0082
 	wmMButtonUp      = 0x0208
 	wmMyGoAppTray    = 0x8000 + 3 // mygo internal/windows/win32.go: wmAppTray = wmApp + 3
-	traySubclassID   = 0x564D4D43 // "VMMC"
+	traySubclassID   = 0x53444D43 // "SDMC"
 	myGoAppClassName = "MyGoApp"
 )
 

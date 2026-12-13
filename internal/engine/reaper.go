@@ -7,8 +7,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
-	"veilmem/internal/config"
-	"veilmem/internal/winapi"
+	"soide/internal/config"
+	"soide/internal/winapi"
 )
 
 type ReapTrigger uint8

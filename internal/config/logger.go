@@ -12,7 +12,7 @@ import (
 )
 
 const (
-	MaxLogFileBytes     = 512 * 1024 // 512 KB per file, keeps veilmem.log + veilmem.log.old (<= 1 MB total)
+	MaxLogFileBytes     = 512 * 1024 // 512 KB per file, keeps soide.log + soide.log.old (<= 1 MB total)
 	rotateBackoffPeriod = 30 * time.Second
 )
 

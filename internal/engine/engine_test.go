@@ -3,11 +3,13 @@
 package engine
 
 import (
+	"context"
 	"encoding/binary"
 	"errors"
 	"os"
 	"os/exec"
 	"runtime"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -15,8 +17,8 @@ import (
 	"time"
 	"unicode/utf16"
 	"unsafe"
-	"veilmem/internal/config"
-	"veilmem/internal/winapi"
+	"soide/internal/config"
+	"soide/internal/winapi"
 )
 
 func TestComputeEarliestDuePreventsStarvation(t *testing.T) {
@@ -1437,7 +1439,14 @@ func TestGovernorLowMemNoSpinStopLifecycleGraceAndBlacklist(t *testing.T) {
 }
 
 func TestHelperSleepProcess(t *testing.T) {
-	if os.Getenv("VEILMEM_TEST_SLEEPER") != "1" {
+	if codeStr := os.Getenv("SOIDE_TEST_EXIT_CODE"); codeStr != "" {
+		code, err := strconv.Atoi(codeStr)
+		if err != nil {
+			code = 2
+		}
+		os.Exit(code)
+	}
+	if os.Getenv("SOIDE_TEST_SLEEPER") != "1" {
 		return
 	}
 	time.Sleep(15 * time.Second)
@@ -1445,7 +1454,7 @@ func TestHelperSleepProcess(t *testing.T) {
 
 func TestRealOSProcessPartialMaskAndHardCapPreserve(t *testing.T) {
 	cmd := exec.Command(os.Args[0], "-test.run=^TestHelperSleepProcess$")
-	cmd.Env = append(os.Environ(), "VEILMEM_TEST_SLEEPER=1")
+	cmd.Env = append(os.Environ(), "SOIDE_TEST_SLEEPER=1")
 	if err := cmd.Start(); err != nil {
 		t.Fatalf("failed to start sleeper subprocess: %v", err)
 	}
@@ -1534,5 +1543,174 @@ func TestRealOSProcessPartialMaskAndHardCapPreserve(t *testing.T) {
 	}
 	if flagsAfterLift&winapi.QuotaLimitsHardWSMaxEnable != 0 {
 		t.Fatalf("LiftProcessMemoryCap did not clear HARDWS_MAX_ENABLE: 0x%X", flagsAfterLift)
+	}
+}
+
+func TestWinapiUTF16ToStringSurrogatesAndASCII(t *testing.T) {
+	if got := winapiUTF16ToString(nil); got != "" {
+		t.Fatalf("winapiUTF16ToString(nil) = %q, want empty", got)
+	}
+	if got := winapiUTF16ToString([]uint16{0, 'a'}); got != "" {
+		t.Fatalf("winapiUTF16ToString(leading NUL) = %q, want empty", got)
+	}
+	if got := winapiUTF16ToString([]uint16{'c', 'm', 'd', '.', 'e', 'x', 'e', 0, 'x'}); got != "cmd.exe" {
+		t.Fatalf("winapiUTF16ToString(ASCII+NUL) = %q, want cmd.exe", got)
+	}
+
+	cjk := utf16.Encode([]rune("测试.exe"))
+	cjk = append(cjk, 0, 'z')
+	if got := winapiUTF16ToString(cjk); got != "测试.exe" {
+		t.Fatalf("winapiUTF16ToString(CJK) = %q, want 测试.exe", got)
+	}
+
+	const nonBMP = "测试🚀app.exe"
+	sur := utf16.Encode([]rune(nonBMP))
+	surWithTrailing := append(append([]uint16(nil), sur...), 0, 'x')
+	if got := winapiUTF16ToString(surWithTrailing); got != nonBMP {
+		t.Fatalf("winapiUTF16ToString(surrogate) = %q, want %q", got, nonBMP)
+	}
+}
+
+func TestClassifyWSLListErrorAllLocalesAndFailures(t *testing.T) {
+	makeExitErr := func(code int) error {
+		cmd := exec.Command(os.Args[0], "-test.run=^TestHelperSleepProcess$")
+		cmd.Env = append(os.Environ(), "SOIDE_TEST_EXIT_CODE="+strconv.Itoa(code))
+		err := cmd.Run()
+		if err == nil {
+			t.Fatalf("expected helper subprocess with exit code %d to fail", code)
+		}
+		return err
+	}
+
+	exit1Err := makeExitErr(1)
+	exitNeg1Err := makeExitErr(-1)
+	exit2Err := makeExitErr(2)
+
+	encodeUTF16LE := func(s string) []byte {
+		u := utf16.Encode([]rune(s))
+		b := make([]byte, 2+len(u)*2)
+		b[0], b[1] = 0xFF, 0xFE
+		for i, v := range u {
+			binary.LittleEndian.PutUint16(b[2+i*2:], v)
+		}
+		return b
+	}
+
+	// Empty / nil / ErrNotFound / no-running across multiple Windows locales must return nil.
+	if err := classifyWSLListError(nil, nil, nil, nil); err != nil {
+		t.Fatalf("nil err -> %v, want nil", err)
+	}
+	if err := classifyWSLListError(nil, nil, []byte("wsl.exe not found"), exec.ErrNotFound); err != nil {
+		t.Fatalf("ErrNotFound -> %v, want nil", err)
+	}
+	if err := classifyWSLListError(nil, nil, nil, exit1Err); err != nil {
+		t.Fatalf("empty output + exit 1 -> %v, want nil", err)
+	}
+
+	localeOutputs := []struct {
+		name string
+		out  []byte
+		err  error
+	}{
+		{"en", []byte("There are no running distributions.\r\n"), exit1Err},
+		{"zh-CN-no-running", encodeUTF16LE("没有正在运行的发行版。\r\n"), exit1Err},
+		{"zh-CN-no-installed", encodeUTF16LE("适用于 Linux 的 Windows 子系统没有已安装的分发。https://aka.ms/wslinstall\r\n"), exit1Err},
+		{"zh-TW", encodeUTF16LE("沒有正在執行的發佈。\r\n"), exitNeg1Err},
+		{"ja-JP", encodeUTF16LE("実行中のディストリビューションはありません。\r\n"), exit1Err},
+		{"de-DE", encodeUTF16LE("Es werden keine Verteilungen ausgeführt.\r\n"), exitNeg1Err},
+	}
+	for _, tc := range localeOutputs {
+		if err := classifyWSLListError(nil, nil, tc.out, tc.err); err != nil {
+			t.Fatalf("%s locale unexpectedly returned error: %v", tc.name, err)
+		}
+	}
+
+	// Explicit WSL error codes & HRESULTs, context cancellation/timeouts, and non-1/-1 exit codes must return errors.
+	if err := classifyWSLListError(context.Canceled, nil, nil, exit1Err); !errors.Is(err, context.Canceled) {
+		t.Fatalf("parent Canceled = %v, want context.Canceled", err)
+	}
+	if err := classifyWSLListError(nil, context.DeadlineExceeded, nil, exit1Err); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("ctx DeadlineExceeded = %v, want context.DeadlineExceeded", err)
+	}
+	if err := classifyWSLListError(nil, nil, []byte("Error code: Wsl/Service/E_UNEXPECTED"), exit1Err); err == nil {
+		t.Fatal("expected error for Wsl/Service/E_UNEXPECTED even on exit 1")
+	}
+	if err := classifyWSLListError(nil, nil, []byte("Catastrophic failure (0x8007019e)"), exitNeg1Err); err == nil {
+		t.Fatal("expected error for 0x8007019e HRESULT even on exit -1")
+	}
+	if err := classifyWSLListError(nil, nil, []byte("未知错误"), exit2Err); err == nil {
+		t.Fatal("expected error for exit code 2 with unrecognized output")
+	}
+
+	// ReliefWSL2CacheContext honors pre-canceled context and closed ExtGuard cleanly.
+	eg := NewExtGuard(nil)
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, execd, err := eg.ReliefWSL2CacheContext(canceledCtx, nil, &SystemSnapshot{WSLRunning: true, WSLPrivateBytes: 2 << 30}, true, false, 1024); !errors.Is(err, context.Canceled) || execd {
+		t.Fatalf("canceled context returned (exec=%v, err=%v), want (false, context.Canceled)", execd, err)
+	}
+
+	eg.ReleaseAll()
+	if freed, execd, err := eg.ReliefWSL2CacheContext(context.Background(), nil, &SystemSnapshot{WSLRunning: true, WSLPrivateBytes: 2 << 30}, true, false, 1024); err != nil || execd || freed != 0 {
+		t.Fatalf("closed ExtGuard returned (freed=%v, exec=%v, err=%v), want (0, false, nil)", freed, execd, err)
+	}
+}
+
+func TestGovernorStopCancelsAndWaitsForAsyncWSLRelief(t *testing.T) {
+	snap := NewSnapshotter()
+	led := NewLedger()
+	reap := NewReaper(snap, led)
+	ext := NewExtGuard(nil)
+
+	started := make(chan struct{})
+	finished := make(chan struct{})
+	var calls atomic.Int32
+	var ctxCanceled atomic.Bool
+
+	ext.wslReliefFn = func(ctx context.Context, _ *Snapshotter, _ *SystemSnapshot, _ bool, _ bool, _ float64) (float64, bool, error) {
+		calls.Add(1)
+		close(started)
+		<-ctx.Done()
+		ctxCanceled.Store(true)
+		time.Sleep(25 * time.Millisecond)
+		close(finished)
+		return 0, false, ctx.Err()
+	}
+
+	gov := NewGovernor(snap, led, reap, ext, config.Default(), nil)
+	gov.launchAsyncWSLRelief(false, 1024)
+
+	select {
+	case <-started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("launchAsyncWSLRelief did not start in time")
+	}
+
+	stopDone := make(chan struct{})
+	go func() {
+		gov.Stop()
+		close(stopDone)
+	}()
+
+	select {
+	case <-stopDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Governor.Stop() timed out waiting for async WSL relief")
+	}
+
+	if !ctxCanceled.Load() {
+		t.Fatal("expected Governor.Stop() to cancel async WSL relief context")
+	}
+	select {
+	case <-finished:
+	default:
+		t.Fatal("Governor.Stop() returned before async WSL relief goroutine finished")
+	}
+
+	// Launching after Stop() must be a no-op.
+	gov.launchAsyncWSLRelief(false, 1024)
+	time.Sleep(30 * time.Millisecond)
+	if got := calls.Load(); got != 1 {
+		t.Fatalf("async WSL relief calls = %d, want 1 (post-Stop call must be ignored)", got)
 	}
 }

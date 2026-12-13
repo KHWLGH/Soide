@@ -5,8 +5,8 @@ package ui
 import (
 	"fmt"
 	"strings"
-	"veilmem/internal/engine"
-	"veilmem/internal/winapi"
+	"soide/internal/engine"
+	"soide/internal/winapi"
 
 	"github.com/egoist/mygo/ui"
 )
@@ -22,7 +22,7 @@ func (s *Shell) renderLogTab(c *ui.Context) {
 
 		ui.SearchField(c, &s.logSearch).Placeholder("搜索日志内容...").Label("搜索日志").Width(175)
 
-		if iconLabelButton(c, icoFolder, "日志目录", false).Tooltip("打开 veilmem.log 所在目录").Clicked() {
+		if iconLabelButton(c, icoFolder, "日志目录", false).Tooltip("打开 soide.log 所在目录").Clicked() {
 			if err := winapi.OpenFolderInExplorer(s.cfgDir); err != nil {
 				c.Toast(fmt.Sprintf("打开失败: %v", err))
 			}

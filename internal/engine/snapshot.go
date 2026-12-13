@@ -8,10 +8,11 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 	"unsafe"
-	"veilmem/internal/config"
-	"veilmem/internal/winapi"
+	"soide/internal/config"
+	"soide/internal/winapi"
 )
 
 type ExemptionReason uint8
@@ -669,17 +670,22 @@ func utf16UnicodeStringToGo(us winapi.UnicodeString) string {
 }
 
 func winapiUTF16ToString(s []uint16) string {
+	for i, v := range s {
+		if v == 0 {
+			s = s[:i]
+			break
+		}
+		if v >= 0x80 {
+			return syscall.UTF16ToString(s)
+		}
+	}
+	if len(s) == 0 {
+		return ""
+	}
 	var b strings.Builder
 	b.Grow(len(s))
 	for _, v := range s {
-		if v == 0 {
-			break
-		}
-		if v < 0x80 {
-			b.WriteByte(byte(v))
-		} else {
-			b.WriteRune(rune(v))
-		}
+		b.WriteByte(byte(v))
 	}
 	return b.String()
 }

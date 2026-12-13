@@ -1,6 +1,7 @@
 ﻿param(
     [switch]$Console,
-    [switch]$RebuildRes
+    [switch]$RebuildRes,
+    [string]$Version = ""
 )
 
 $ErrorActionPreference = "Stop"
@@ -100,7 +101,7 @@ if (-not $repoRoot) {
 
 $goSumPath = Join-Path $repoRoot "go.sum"
 if (-not (Test-Path $goSumPath)) {
-    Write-Host "[VeilMem] Resolving go.sum via go mod tidy..." -ForegroundColor Cyan
+    Write-Host "[Soide] Resolving go.sum via go mod tidy..." -ForegroundColor Cyan
     Push-Location $repoRoot
     try {
         go mod tidy
@@ -112,12 +113,12 @@ if (-not (Test-Path $goSumPath)) {
     }
 }
 
-$cmdDir = Join-Path $repoRoot "cmd\veilmem"
-$sysoPath = Join-Path $cmdDir "veilmem_windows_amd64.syso"
+$cmdDir = Join-Path $repoRoot "cmd\soide"
+$sysoPath = Join-Path $cmdDir "soide_windows_amd64.syso"
 $resInputs = @(
-    (Join-Path $cmdDir "veilmem.rc"),
-    (Join-Path $cmdDir "veilmem.manifest"),
-    (Join-Path $cmdDir "veilmem.ico")
+    (Join-Path $cmdDir "soide.rc"),
+    (Join-Path $cmdDir "soide.manifest"),
+    (Join-Path $cmdDir "soide.ico")
 )
 
 $needsResBuild = $RebuildRes -or -not (Test-Path $sysoPath)
@@ -137,22 +138,22 @@ if ($needsResBuild) {
     $incShared = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\Include\*\shared" -ErrorAction SilentlyContinue | Select-Object -Last 1 -ExpandProperty FullName
     $cvtres = Get-ChildItem "C:\Program Files*\Microsoft Visual Studio" -Recurse -Filter "cvtres.exe" -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty FullName
     if ($rc -and $incUm -and $incShared -and $cvtres) {
-        Write-Host "[VeilMem] Compiling embedded PE resources (icon, version info, UAC manifest)..." -ForegroundColor Cyan
+        Write-Host "[Soide] Compiling embedded PE resources (icon, version info, UAC manifest)..." -ForegroundColor Cyan
         Push-Location $cmdDir
         try {
-            & $rc /nologo /i "$incUm" /i "$incShared" /fo veilmem.res veilmem.rc
+            & $rc /nologo /i "$incUm" /i "$incShared" /fo soide.res soide.rc
             if ($LASTEXITCODE -ne 0) { throw "rc.exe failed with exit code $LASTEXITCODE" }
-            & $cvtres /nologo /machine:amd64 /out:veilmem_windows_amd64.syso veilmem.res
+            & $cvtres /nologo /machine:amd64 /out:soide_windows_amd64.syso soide.res
             if ($LASTEXITCODE -ne 0) { throw "cvtres.exe failed with exit code $LASTEXITCODE" }
-            Remove-Item veilmem.res -Force -ErrorAction SilentlyContinue
+            Remove-Item soide.res -Force -ErrorAction SilentlyContinue
             ConvertTo-GoRsrcSyso $sysoPath
         } finally {
             Pop-Location
         }
     } elseif (-not (Test-Path $sysoPath)) {
-        Write-Host "[VeilMem] Warning: rc.exe/cvtres.exe not found; building without embedded .syso resources." -ForegroundColor Yellow
+        Write-Host "[Soide] Warning: rc.exe/cvtres.exe not found; building without embedded .syso resources." -ForegroundColor Yellow
     } else {
-        Write-Host "[VeilMem] Warning: rc.exe/cvtres.exe not found; reusing existing .syso resources." -ForegroundColor Yellow
+        Write-Host "[Soide] Warning: rc.exe/cvtres.exe not found; reusing existing .syso resources." -ForegroundColor Yellow
     }
 }
 
@@ -161,17 +162,20 @@ if (-not $Console) {
     # 默认隐藏控制台黑框（-once / -headless / -h 会自动挂载并重绑父终端输入输出）
     $ldflags += " -H=windowsgui"
 }
+if ($Version.Trim()) {
+    $ldflags += " -X soide/internal/config.AppVersion=$($Version.Trim())"
+}
 
 $distDir = Join-Path $repoRoot "dist"
 if (-not (Test-Path $distDir)) {
     New-Item -ItemType Directory -Force -Path $distDir | Out-Null
 }
-$outExe = Join-Path $distDir "veilmem.exe"
+$outExe = Join-Path $distDir "soide.exe"
 
-Write-Host "[VeilMem] Building Windows x64 Native D3D11/Mica binary (CGO_ENABLED=0)..." -ForegroundColor Cyan
+Write-Host "[Soide] Building Windows x64 Native D3D11/Mica binary (CGO_ENABLED=0)..." -ForegroundColor Cyan
 Push-Location $repoRoot
 try {
-    go build -buildvcs=false -trimpath -ldflags="$ldflags" -o $outExe ./cmd/veilmem
+    go build -buildvcs=false -trimpath -ldflags="$ldflags" -o $outExe ./cmd/soide
     if ($LASTEXITCODE -ne 0) {
         throw "go build failed with exit code $LASTEXITCODE"
     }
@@ -181,7 +185,7 @@ try {
 
 $sizeMB = [math]::Round((Get-Item $outExe).Length / 1MB, 2)
 if (Test-Path $sysoPath) {
-    Write-Host "[VeilMem] Done -> dist\veilmem.exe ($sizeMB MB, embedded icon + manifest + version info)" -ForegroundColor Green
+    Write-Host "[Soide] Done -> dist\soide.exe ($sizeMB MB, embedded icon + manifest + version info)" -ForegroundColor Green
 } else {
-    Write-Host "[VeilMem] Done -> dist\veilmem.exe ($sizeMB MB, no embedded .syso resources)" -ForegroundColor Yellow
+    Write-Host "[Soide] Done -> dist\soide.exe ($sizeMB MB, no embedded .syso resources)" -ForegroundColor Yellow
 }

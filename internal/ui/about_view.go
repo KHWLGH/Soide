@@ -7,8 +7,8 @@ import (
 	"os"
 	"runtime"
 	"strings"
-	"veilmem/internal/config"
-	"veilmem/internal/winapi"
+	"soide/internal/config"
+	"soide/internal/winapi"
 
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
@@ -40,8 +40,8 @@ func (s *Shell) renderAboutTab(c *ui.Context) {
 
 				ui.Column(c).Grow(1).MinWidth(0).Gap(4).Children(func() {
 					ui.Row(c).AlignItems(ui.Center).Gap(8).Children(func() {
-						ui.Text(c, "VeilMem").FontSize(18).Bold().SingleLine()
-						statusPill(c, nil, "v"+AppVersion, t.Accent)
+						ui.Text(c, "Soide").FontSize(18).Bold().SingleLine()
+						statusPill(c, nil, "v"+config.AppVersion, t.Accent)
 						if s.isElevated {
 							statusPill(c, icoShieldChk, elevText, t.Success)
 						} else {
@@ -61,7 +61,7 @@ func (s *Shell) renderAboutTab(c *ui.Context) {
 
 			// Card 2: Runtime & Paths (compact key-value rows)
 			ui.Column(c).FillWidth().Padding(14, 18).Gap(9).Radius(10).Background(cardBg(t)).Border(1, t.Border).Children(func() {
-				metricRow(c, "版本与架构", fmt.Sprintf("v%s (Windows %s)", AppVersion, runtime.GOARCH))
+				metricRow(c, "版本与架构", fmt.Sprintf("v%s (Windows %s)", config.AppVersion, runtime.GOARCH))
 				metricRow(c, "编译运行时", runtime.Version())
 				metricRow(c, "系统物理内存", memText)
 
@@ -108,7 +108,7 @@ func (s *Shell) buildAboutDiagnosticsText(memText, elevText, logPath string) str
 		capMode = "严格硬顶"
 	}
 	lines := []string{
-		fmt.Sprintf("VeilMem v%s (%s/%s)", AppVersion, runtime.GOOS, runtime.GOARCH),
+		fmt.Sprintf("Soide v%s (%s/%s)", config.AppVersion, runtime.GOOS, runtime.GOARCH),
 		fmt.Sprintf("Runtime: %s", runtime.Version()),
 		fmt.Sprintf("Memory: %s (Load %d%%)", memText, s.memStatus.MemoryLoad),
 		fmt.Sprintf("Privilege: %s", elevText),

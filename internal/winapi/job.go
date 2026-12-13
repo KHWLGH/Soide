@@ -15,7 +15,7 @@ var (
 
 const (
 	// AssignProcessToJobObject requires PROCESS_SET_QUOTA | PROCESS_TERMINATE on the target handle.
-	// Note: VeilMem NEVER sets JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, so target processes are never killed.
+	// Note: Soide NEVER sets JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, so target processes are never killed.
 	ProcessTerminate                uint32 = 0x0001
 	JobAssignProcessAccess          uint32 = ProcessSetQuota | ProcessTerminate | ProcessQueryLimitedInformation
 	JobObjectExtendedLimitInfoClass uint32 = 9

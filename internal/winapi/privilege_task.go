@@ -17,7 +17,7 @@ const (
 	SeProfileSingleProcessPrivilege uint32 = 13
 	SeDebugPrivilege                uint32 = 20
 
-	autostartTaskName          = "VeilMem_Autostart"
+	autostartTaskName          = "Soide_Autostart"
 	taskCreateOrUpdate uintptr = 6
 	taskLogonInteractiveToken uintptr = 3
 	clsctxInprocServer uintptr = 0x1
@@ -246,7 +246,7 @@ func SetAutostartTask(enable bool, exePath string) error {
 		exePath = absExe
 	}
 	workDir := filepath.Dir(exePath)
-	xmlDef := buildTaskXML(exePath, workDir)
+	xmlDef := buildTaskXML(exePath, workDir, currentUserSID())
 	xmlBSTR, err := allocBSTR(xmlDef)
 	if err != nil {
 		return err
@@ -275,24 +275,49 @@ func SetAutostartTask(enable bool, exePath string) error {
 	return nil
 }
 
-func buildTaskXML(exePath, workDir string) string {
+func currentUserSID() string {
+	tok, err := syscall.OpenCurrentProcessToken()
+	if err != nil || tok == 0 {
+		return ""
+	}
+	defer tok.Close()
+
+	tu, err := tok.GetTokenUser()
+	if err != nil || tu == nil || tu.User.Sid == nil {
+		return ""
+	}
+	sid, err := tu.User.Sid.String()
+	if err != nil {
+		return ""
+	}
+	return sid
+}
+
+func buildTaskXML(exePath, workDir, userID string) string {
 	esc := func(s string) string {
 		r := strings.NewReplacer("&", "&amp;", "<", "&lt;", ">", "&gt;", `"`, "&quot;", "'", "&apos;")
 		return r.Replace(s)
 	}
+	triggerUser := ""
+	principalUser := ""
+	if trimmed := strings.TrimSpace(userID); trimmed != "" {
+		uidEsc := esc(trimmed)
+		triggerUser = "\n      <UserId>" + uidEsc + "</UserId>"
+		principalUser = "\n      <UserId>" + uidEsc + "</UserId>"
+	}
 	return fmt.Sprintf(`<?xml version="1.0" encoding="UTF-16"?>
 <Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
   <RegistrationInfo>
-    <Description>VeilMem Native Memory Governor and Battery Saver (UAC-Free Tray Autostart)</Description>
+    <Description>Soide Native Memory Governor and Battery Saver (UAC-Free Tray Autostart)</Description>
   </RegistrationInfo>
   <Triggers>
     <LogonTrigger>
       <Enabled>true</Enabled>
-      <Delay>PT3S</Delay>
+      <Delay>PT3S</Delay>%s
     </LogonTrigger>
   </Triggers>
   <Principals>
-    <Principal id="Author">
+    <Principal id="Author">%s
       <LogonType>InteractiveToken</LogonType>
       <RunLevel>HighestAvailable</RunLevel>
     </Principal>
@@ -317,5 +342,5 @@ func buildTaskXML(exePath, workDir string) string {
       <WorkingDirectory>%s</WorkingDirectory>
     </Exec>
   </Actions>
-</Task>`, esc(exePath), esc(workDir))
+</Task>`, triggerUser, principalUser, esc(exePath), esc(workDir))
 }

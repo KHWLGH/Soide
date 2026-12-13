@@ -6,8 +6,8 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
-	"veilmem/internal/config"
-	"veilmem/internal/winapi"
+	"soide/internal/config"
+	"soide/internal/winapi"
 
 	"github.com/egoist/mygo/ui"
 )

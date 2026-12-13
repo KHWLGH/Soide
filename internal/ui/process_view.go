@@ -8,8 +8,8 @@ import (
 	"sort"
 	"strconv"
 	"strings"
-	"veilmem/internal/config"
-	"veilmem/internal/engine"
+	"soide/internal/config"
+	"soide/internal/engine"
 
 	"github.com/egoist/mygo/ui"
 )
@@ -476,7 +476,7 @@ func (s *Shell) stripProcessWSAsync(key engine.ProcKey, name string, fromFlyout 
 					if flyOpen {
 						s.pendingFlyoutToast = msg
 					} else {
-						s.notifyUser("VeilMem · 释放失败", msg, false)
+						s.notifyUser("Soide · 释放失败", msg, false)
 					}
 				}
 				if !fromFlyout || winOpen {
@@ -489,7 +489,7 @@ func (s *Shell) stripProcessWSAsync(key engine.ProcKey, name string, fromFlyout 
 					if flyOpen {
 						s.pendingFlyoutToast = msg
 					} else if !winOpen {
-						s.notifyUser("VeilMem", msg, false)
+						s.notifyUser("Soide", msg, false)
 					}
 				}
 				if !fromFlyout || winOpen {

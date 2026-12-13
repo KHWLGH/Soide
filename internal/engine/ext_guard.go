@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"os"
 	"os/exec"
 	"sort"
 	"strings"
@@ -16,8 +17,8 @@ import (
 	"syscall"
 	"time"
 	"unicode/utf16"
-	"veilmem/internal/config"
-	"veilmem/internal/winapi"
+	"soide/internal/config"
+	"soide/internal/winapi"
 )
 
 const (
@@ -109,6 +110,7 @@ type ExtGuard struct {
 	ruleLastTrim   map[string]time.Time
 	lastWSLRelief  time.Time
 	capOps         *capWinAPIOps
+	wslReliefFn    func(ctx context.Context, snapter *Snapshotter, snap *SystemSnapshot, manual bool, onBattery bool, thresholdMB float64) (float64, bool, error)
 }
 
 func (g *ExtGuard) ops() capWinAPIOps {
@@ -931,6 +933,30 @@ func (g *ExtGuard) ReleaseAll() int {
 // ReliefWSL2Cache drops Linux guest page caches + triggers buddy-allocator memory compaction
 // so Hyper-V's dynamic memory balloon immediately returns contiguous free pages to Windows.
 func (g *ExtGuard) ReliefWSL2Cache(snapter *Snapshotter, snap *SystemSnapshot, manual bool, onBattery bool, thresholdMB float64) (freedMB float64, executed bool, err error) {
+	return g.ReliefWSL2CacheContext(context.Background(), snapter, snap, manual, onBattery, thresholdMB)
+}
+
+// ReliefWSL2CacheContext drops Linux guest page caches + triggers buddy-allocator memory compaction
+// so Hyper-V's dynamic memory balloon immediately returns contiguous free pages to Windows,
+// honoring parentCtx cancellation and ExtGuard closure.
+func (g *ExtGuard) ReliefWSL2CacheContext(parentCtx context.Context, snapter *Snapshotter, snap *SystemSnapshot, manual bool, onBattery bool, thresholdMB float64) (freedMB float64, executed bool, err error) {
+	if parentCtx == nil {
+		parentCtx = context.Background()
+	}
+	if g.wslReliefFn != nil {
+		return g.wslReliefFn(parentCtx, snapter, snap, manual, onBattery, thresholdMB)
+	}
+	if err := parentCtx.Err(); err != nil {
+		return 0, false, err
+	}
+
+	g.mu.Lock()
+	closed := g.closed
+	g.mu.Unlock()
+	if closed {
+		return 0, false, nil
+	}
+
 	if snap == nil && snapter != nil {
 		snap, err = snapter.Capture(false)
 		if err != nil {
@@ -947,7 +973,7 @@ func (g *ExtGuard) ReliefWSL2Cache(snapter *Snapshotter, snap *SystemSnapshot, m
 			return 0, false, nil
 		}
 		g.mu.Lock()
-		if time.Since(g.lastWSLRelief) < 10*time.Minute {
+		if g.closed || time.Since(g.lastWSLRelief) < 10*time.Minute {
 			g.mu.Unlock()
 			return 0, false, nil
 		}
@@ -955,7 +981,7 @@ func (g *ExtGuard) ReliefWSL2Cache(snapter *Snapshotter, snap *SystemSnapshot, m
 		g.mu.Unlock()
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
+	ctx, cancel := context.WithTimeout(parentCtx, 6*time.Second)
 	defer cancel()
 
 	// Discover an actually running distro first so we never cold-start a stopped default distro
@@ -979,6 +1005,9 @@ func (g *ExtGuard) ReliefWSL2Cache(snapter *Snapshotter, snap *SystemSnapshot, m
 		CreationFlags: createNoWindowFlag,
 	}
 	if out, runErr := cmd.CombinedOutput(); runErr != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return 0, false, ctxErr
+		}
 		detail := strings.TrimSpace(decodeWSLText(out))
 		if detail != "" {
 			return 0, true, fmt.Errorf("wsl(%s) drop_caches 执行失败: %s (%w)", distro, detail, runErr)
@@ -989,7 +1018,13 @@ func (g *ExtGuard) ReliefWSL2Cache(snapter *Snapshotter, snap *SystemSnapshot, m
 	// Adaptive Hyper-V balloon settle poll (up to 900ms, exits early once host sees pages returned)
 	if snapter != nil {
 		for attempt := 0; attempt < 6; attempt++ {
-			time.Sleep(150 * time.Millisecond)
+			tm := time.NewTimer(150 * time.Millisecond)
+			select {
+			case <-ctx.Done():
+				tm.Stop()
+				return freedMB, true, nil
+			case <-tm.C:
+			}
 			if afterSnap, errAfter := snapter.Capture(false); errAfter == nil && afterSnap.WSLRunning {
 				afterMB := float64(afterSnap.WSLPrivateBytes) / (1024 * 1024)
 				if beforeMB > afterMB {
@@ -1009,21 +1044,78 @@ func findRunningWSLDistro(parentCtx context.Context) (string, error) {
 	defer cancel()
 
 	cmd := exec.CommandContext(ctx, "wsl.exe", "--list", "--running", "--quiet")
+	cmd.Env = append(os.Environ(), "WSL_UTF8=1")
 	cmd.SysProcAttr = &syscall.SysProcAttr{
 		HideWindow:    true,
 		CreationFlags: createNoWindowFlag,
 	}
 	out, err := cmd.CombinedOutput()
 	if err != nil {
-		// wsl.exe returns non-zero when no running distros exist in current user context.
-		txt := strings.ToLower(decodeWSLText(out))
-		if strings.Contains(txt, "no running") || strings.Contains(txt, "没有正在运行") || strings.TrimSpace(txt) == "" {
-			return "", nil
+		if clsErr := classifyWSLListError(parentCtx.Err(), ctx.Err(), out, err); clsErr != nil {
+			return "", clsErr
 		}
-		return "", fmt.Errorf("查询运行中的 WSL2 发行版失败: %s", strings.TrimSpace(decodeWSLText(out)))
+		return "", nil
 	}
 	distros := parseWSLRunningDistros(out)
 	return selectBestWSLDistro(distros), nil
+}
+
+func hasExplicitWSLErrorCode(detail string) bool {
+	low := strings.ToLower(detail)
+	if strings.Contains(low, "wsl/") {
+		return true
+	}
+	for i := 0; i+10 <= len(low); i++ {
+		if low[i:i+3] == "0x8" {
+			allHex := true
+			for j := i + 3; j < i+10; j++ {
+				c := low[j]
+				if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+					allHex = false
+					break
+				}
+			}
+			if allHex {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func classifyWSLListError(parentErr, ctxErr error, out []byte, err error) error {
+	if parentErr != nil {
+		return parentErr
+	}
+	if ctxErr != nil {
+		return ctxErr
+	}
+	if err == nil || errors.Is(err, exec.ErrNotFound) {
+		return nil
+	}
+	detail := strings.TrimSpace(decodeWSLText(out))
+	if detail == "" {
+		return nil
+	}
+	if hasExplicitWSLErrorCode(detail) {
+		return fmt.Errorf("查询运行中的 WSL2 发行版失败: %s", detail)
+	}
+	var exitErr *exec.ExitError
+	if errors.As(err, &exitErr) {
+		code := exitErr.ExitCode()
+		if code == 1 || int32(code) == -1 {
+			return nil
+		}
+	}
+	low := strings.ToLower(detail)
+	if strings.Contains(low, "no running") ||
+		strings.Contains(low, "no installed") ||
+		strings.Contains(low, "没有正在运行") ||
+		strings.Contains(low, "没有已安装") ||
+		strings.Contains(low, "aka.ms/wslinstall") {
+		return nil
+	}
+	return fmt.Errorf("查询运行中的 WSL2 发行版失败: %s (%w)", detail, err)
 }
 
 // decodeWSLText decodes UTF-16LE (default wsl.exe output on Windows) or UTF-8 cleanly.

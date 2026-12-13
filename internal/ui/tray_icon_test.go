@@ -41,7 +41,7 @@ func TestRenderDynamicTrayPNGAndCacheConsistency(t *testing.T) {
 	}
 
 	// Optional visual sheet dump for inspection
-	if dumpDir := os.Getenv("VEILMEM_DUMP_DIR"); dumpDir != "" {
+	if dumpDir := os.Getenv("SOIDE_DUMP_DIR"); dumpDir != "" {
 		sheet := image.NewRGBA(image.Rect(0, 0, 520, 180))
 		// Top row: dark taskbar background; bottom row: light taskbar background
 		draw.Draw(sheet, image.Rect(0, 0, 520, 90), &image.Uniform{color.RGBA{28, 30, 34, 255}}, image.Point{}, draw.Src)

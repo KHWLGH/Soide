@@ -885,7 +885,7 @@ func HardCapProcessWorkingSet(hProcess uintptr, maxBytes uintptr) error {
 	return nil
 }
 
-// RestoreProcessWorkingSetQuota removes any VeilMem-installed hard working-set ceiling and
+// RestoreProcessWorkingSetQuota removes any Soide-installed hard working-set ceiling and
 // restores the process's original working-set quota bounds.
 func RestoreProcessWorkingSetQuota(hProcess uintptr, origMin, origMax uintptr, origFlags uint32) error {
 	if origMin < 200*1024 {

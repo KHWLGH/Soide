@@ -1,4 +1,4 @@
-module veilmem
+module soide
 
 go 1.27.3
 

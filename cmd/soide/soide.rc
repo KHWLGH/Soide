@@ -1,7 +1,7 @@
 #include <winver.h>
 
-1 ICON "veilmem.ico"
-1 24 "veilmem.manifest"
+1 ICON "soide.ico"
+1 24 "soide.manifest"
 
 VS_VERSION_INFO VERSIONINFO
 FILEVERSION     0,1,0,0
@@ -16,12 +16,12 @@ BEGIN
     BEGIN
         BLOCK "040904B0"
         BEGIN
-            VALUE "CompanyName",      "VeilMem"
-            VALUE "FileDescription",  "VeilMem Memory Cleaner and Battery Saver"
+            VALUE "CompanyName",      "Soide"
+            VALUE "FileDescription",  "Soide Memory Cleaner and Battery Saver"
             VALUE "FileVersion",      "0.1.0.0"
-            VALUE "InternalName",     "veilmem.exe"
-            VALUE "OriginalFilename", "veilmem.exe"
-            VALUE "ProductName",      "VeilMem"
+            VALUE "InternalName",     "soide.exe"
+            VALUE "OriginalFilename", "soide.exe"
+            VALUE "ProductName",      "Soide"
             VALUE "ProductVersion",   "0.1.0"
         END
     END

@@ -6,9 +6,9 @@ import (
 	"fmt"
 	"sort"
 	"time"
-	"veilmem/internal/config"
-	"veilmem/internal/engine"
-	"veilmem/internal/winapi"
+	"soide/internal/config"
+	"soide/internal/engine"
+	"soide/internal/winapi"
 
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
@@ -295,12 +295,13 @@ func (s *Shell) renderTrayFlyout(c *ui.Context) {
 	}
 
 	if s.powerSnap.DisplayState != winapi.DisplayStateOff {
-		if time.Since(s.lastUIRefresh) >= 1500*time.Millisecond {
+		elapsed := time.Since(s.lastUIRefresh)
+		if elapsed >= 1500*time.Millisecond {
 			s.refreshFlyoutDataAsync()
 			s.updateTrayAppearance(false)
 			c.After(1500 * time.Millisecond)
 		} else {
-			c.After(1500*time.Millisecond - time.Since(s.lastUIRefresh))
+			c.After(1500*time.Millisecond - elapsed)
 		}
 	}
 
@@ -345,7 +346,7 @@ func (s *Shell) renderTrayFlyout(c *ui.Context) {
 		// Header: Brand + Crisp Power Pill (zero truncation) + Open Main Window
 		ui.Row(c).AlignItems(ui.Center).Gap(7).Children(func() {
 			ui.Icon(c, icoBrand).Size(18, 18).TextColor(t.Accent)
-			ui.Text(c, "VeilMem").FontSize(14).Bold().SingleLine()
+			ui.Text(c, "Soide").FontSize(14).Bold().SingleLine()
 
 			if paused {
 				statusPill(c, icoPause, fmt.Sprintf("暂停 %dm", int(rem.Minutes())+1), t.Warning)

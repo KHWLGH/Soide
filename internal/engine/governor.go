@@ -3,6 +3,7 @@
 package engine
 
 import (
+	"context"
 	"fmt"
 	"log"
 	"runtime"
@@ -12,8 +13,8 @@ import (
 	"sync/atomic"
 	"syscall"
 	"time"
-	"veilmem/internal/config"
-	"veilmem/internal/winapi"
+	"soide/internal/config"
+	"soide/internal/winapi"
 )
 
 const (
@@ -104,6 +105,8 @@ type Governor struct {
 	powerWakeCh   chan struct{}
 	lowMemWakeCh  chan struct{}
 	stopCh        chan struct{}
+	stopCtx       context.Context
+	stopCancel    context.CancelFunc
 	hookReadyCh   chan struct{}
 	hookDoneCh    chan struct{}
 	lowMemStopEvt uintptr
@@ -137,6 +140,7 @@ func NewGovernor(
 		extGuard.SetPolicy(cfg.ProcessMemoryCapsMB, cfg.MemoryCapMode, cfg.MemoryCapAggregateMultiProc)
 	}
 	initPower := winapi.QuerySystemPower()
+	stopCtx, stopCancel := context.WithCancel(context.Background())
 	return &Governor{
 		snapshotter:    snapshotter,
 		ledger:         ledger,
@@ -152,6 +156,8 @@ func NewGovernor(
 		powerWakeCh:    make(chan struct{}, 4),
 		lowMemWakeCh:   make(chan struct{}, 1),
 		stopCh:         make(chan struct{}),
+		stopCtx:        stopCtx,
+		stopCancel:     stopCancel,
 		hookReadyCh:    make(chan struct{}),
 		hookDoneCh:     make(chan struct{}),
 	}
@@ -517,6 +523,9 @@ func (g *Governor) Stop() {
 		g.mu.Unlock()
 
 		close(g.stopCh)
+		if g.stopCancel != nil {
+			g.stopCancel()
+		}
 		winapi.SignalEvent(g.lowMemStopEvt)
 		winapi.UnsubscribePowerNotifications()
 
@@ -761,14 +770,30 @@ func (g *Governor) triggerUserReap(trigger ReapTrigger, overrideAreas *config.Cl
 		g.recordReport(rep)
 	}
 
-	if trigger != TriggerSingleArea && autoWSL && (!onBat || trigger == TriggerDeepClean) && g.extGuard != nil {
-		go func() {
-			defer func() { _ = recover() }()
-			_, _, _ = g.extGuard.ReliefWSL2Cache(g.snapshotter, nil, false, onBat, wslThresh)
-		}()
+	if trigger != TriggerSingleArea && autoWSL && (!onBat || trigger == TriggerDeepClean) {
+		g.launchAsyncWSLRelief(onBat, wslThresh)
 	}
 
 	return rep, err
+}
+
+func (g *Governor) launchAsyncWSLRelief(onBat bool, thresh float64) {
+	if g.extGuard == nil {
+		return
+	}
+	g.mu.Lock()
+	if g.stopped {
+		g.mu.Unlock()
+		return
+	}
+	g.asyncWG.Add(1)
+	g.mu.Unlock()
+
+	go func() {
+		defer g.asyncWG.Done()
+		defer func() { _ = recover() }()
+		_, _, _ = g.extGuard.ReliefWSL2CacheContext(g.stopCtx, g.snapshotter, nil, false, onBat, thresh)
+	}()
 }
 
 func (g *Governor) runPinnedWinEventThread() {
@@ -1645,7 +1670,7 @@ func (g *Governor) runLowMemoryWatcher() {
 					}
 				}
 				if allowWSL {
-					_, _, _ = g.extGuard.ReliefWSL2Cache(g.snapshotter, nil, false, onBat, wslThresh)
+					_, _, _ = g.extGuard.ReliefWSL2CacheContext(g.stopCtx, g.snapshotter, nil, false, onBat, wslThresh)
 				}
 			}
 		}
@@ -1836,11 +1861,8 @@ func (g *Governor) checkFastThresholdTrigger() {
 		g.notifyStateChange()
 		g.notifyAutoCleanDone(rep)
 
-		if trig == TriggerAutoThreshold && pol.AutoCleanWSL && !onBat && g.extGuard != nil {
-			go func() {
-				defer func() { _ = recover() }()
-				_, _, _ = g.extGuard.ReliefWSL2Cache(g.snapshotter, nil, false, onBat, pol.WSLThresholdMB)
-			}()
+		if trig == TriggerAutoThreshold && pol.AutoCleanWSL && !onBat {
+			g.launchAsyncWSLRelief(onBat, pol.WSLThresholdMB)
 		}
 	}
 }

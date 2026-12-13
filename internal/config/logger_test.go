@@ -14,7 +14,7 @@ import (
 
 func TestRotatingLogWriterRotatesAtCap(t *testing.T) {
 	dir := t.TempDir()
-	p := filepath.Join(dir, "veilmem.log")
+	p := filepath.Join(dir, "soide.log")
 
 	w, err := NewRotatingLogWriter(p)
 	if err != nil {
@@ -43,7 +43,7 @@ func TestRotatingLogWriterRotatesAtCap(t *testing.T) {
 
 func TestRotatingLogWriterSkipsRotationWhenWrittenIsZero(t *testing.T) {
 	dir := t.TempDir()
-	p := filepath.Join(dir, "veilmem.log")
+	p := filepath.Join(dir, "soide.log")
 
 	w, err := NewRotatingLogWriter(p)
 	if err != nil {
@@ -74,7 +74,7 @@ func TestRotatingLogWriterSkipsRotationWhenWrittenIsZero(t *testing.T) {
 
 func TestRotatingLogWriterFallsBackToTruncateWhenOldLocked(t *testing.T) {
 	dir := t.TempDir()
-	p := filepath.Join(dir, "veilmem.log")
+	p := filepath.Join(dir, "soide.log")
 	oldPath := p + ".old"
 
 	if err := os.WriteFile(oldPath, []byte("locked old"), 0644); err != nil {
@@ -110,7 +110,7 @@ func TestRotatingLogWriterFallsBackToTruncateWhenOldLocked(t *testing.T) {
 
 func TestRotatingLogWriterFallsBackToTruncateWhenActiveLocked(t *testing.T) {
 	dir := t.TempDir()
-	p := filepath.Join(dir, "veilmem.log")
+	p := filepath.Join(dir, "soide.log")
 
 	w, err := NewRotatingLogWriter(p)
 	if err != nil {
@@ -143,7 +143,7 @@ func TestRotatingLogWriterFallsBackToTruncateWhenActiveLocked(t *testing.T) {
 
 func TestRotatingLogWriterBacksOffWhenRotateAndTruncateFail(t *testing.T) {
 	dir := t.TempDir()
-	p := filepath.Join(dir, "veilmem.log")
+	p := filepath.Join(dir, "soide.log")
 
 	w, err := NewRotatingLogWriter(p)
 	if err != nil {
@@ -200,7 +200,7 @@ func TestRotatingLogWriterBacksOffWhenRotateAndTruncateFail(t *testing.T) {
 
 func TestRotatingLogWriterWriteAfterCloseReturnsErrClosed(t *testing.T) {
 	dir := t.TempDir()
-	p := filepath.Join(dir, "veilmem.log")
+	p := filepath.Join(dir, "soide.log")
 
 	w, err := NewRotatingLogWriter(p)
 	if err != nil {
@@ -233,7 +233,7 @@ func TestRotatingLogWriterWriteAfterCloseReturnsErrClosed(t *testing.T) {
 
 func TestNewResilientLogWriterBrokenPipeAndInvalidStdout(t *testing.T) {
 	dir := t.TempDir()
-	logPath := filepath.Join(dir, "veilmem.log")
+	logPath := filepath.Join(dir, "soide.log")
 
 	// 1. Invalid/closed stdout handle must not be mirrored, while logFile receives everything.
 	closedR, closedW, err := os.Pipe()

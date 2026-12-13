@@ -15,7 +15,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
-	"veilmem/internal/winapi"
+	"soide/internal/winapi"
 )
 
 func TestParseCLIFlagsHelpDeepTextAndConsoleOrder(t *testing.T) {
@@ -73,7 +73,7 @@ func TestParseCLIFlagsHelpDeepTextAndConsoleOrder(t *testing.T) {
 	// -?, unknown flags, and malformed flags produce error output and attach console BEFORE reading stderr (#8.3).
 	for _, badArgs := range [][]string{{"-?"}, {"-unknown-flag"}, {"-wait-pid=abc"}} {
 		_, out, code, parseErr := ParseCLIFlags(badArgs)
-		if parseErr == nil || code != 2 || !strings.Contains(out, "Usage of veilmem:") {
+		if parseErr == nil || code != 2 || !strings.Contains(out, "Usage of soide:") {
 			t.Fatalf("ParseCLIFlags(%v) = (code=%d, err=%v, out=%q)", badArgs, code, parseErr, out)
 		}
 		var events []string
@@ -101,14 +101,14 @@ func TestParseCLIFlagsHelpDeepTextAndConsoleOrder(t *testing.T) {
 		}
 	}
 
-	// Verify veilmem.manifest keeps requireAdministrator intact (#8.3).
-	manifestPath := filepath.Join("..", "..", "cmd", "veilmem", "veilmem.manifest")
+	// Verify soide.manifest keeps requireAdministrator intact (#8.3).
+	manifestPath := filepath.Join("..", "..", "cmd", "soide", "soide.manifest")
 	manifestBytes, err := os.ReadFile(manifestPath)
 	if err != nil {
 		t.Fatalf("ReadFile(%s) failed: %v", manifestPath, err)
 	}
 	if !strings.Contains(string(manifestBytes), `level="requireAdministrator"`) {
-		t.Fatal(`veilmem.manifest missing level="requireAdministrator"`)
+		t.Fatal(`soide.manifest missing level="requireAdministrator"`)
 	}
 }
 
@@ -123,12 +123,12 @@ func TestAcquireInstanceLocksOrderingAndMutualExclusion(t *testing.T) {
 	if err != nil || proceed || h != 0 {
 		t.Fatalf("secondary GUI lock = (%v, %v, %v), want (0, false, nil)", h, proceed, err)
 	}
-	if !reflect.DeepEqual(order, []string{"setName:VeilMem", "reqGUILock"}) {
+	if !reflect.DeepEqual(order, []string{"setName:Soide", "reqGUILock"}) {
 		t.Fatalf("secondary GUI lock call order = %v", order)
 	}
 
 	// 2. Real Win32 mutex blocks GUI vs -headless and -headless vs -headless.
-	testMutexName := fmt.Sprintf(`Local\VeilMemTestDaemon_%d`, os.Getpid())
+	testMutexName := fmt.Sprintf(`Local\SoideTestDaemon_%d`, os.Getpid())
 	acquireRealTestMutex := func(string) (uintptr, error) {
 		return winapi.TryAcquireInstanceMutex(testMutexName)
 	}
@@ -142,7 +142,7 @@ func TestAcquireInstanceLocksOrderingAndMutualExclusion(t *testing.T) {
 	if errGUI != nil || !proceedGUI || hGUI == 0 {
 		t.Fatalf("primary GUI lock = (0x%X, %v, %v)", hGUI, proceedGUI, errGUI)
 	}
-	if !reflect.DeepEqual(order, []string{"setName:VeilMem", "reqGUILock", "mutex:" + SingleDaemonMutexName}) {
+	if !reflect.DeepEqual(order, []string{"setName:Soide", "reqGUILock", "mutex:" + SingleDaemonMutexName}) {
 		t.Fatalf("primary GUI lock order = %v", order)
 	}
 
@@ -251,4 +251,41 @@ func TestPanicGuardStopsGovernorBeforeRollbackAndRunsDefers(t *testing.T) {
 
 	// Verify LogEarlyError runs cleanly without panicking.
 	LogEarlyError("[Test] early error check %d", 1)
+}
+
+func TestCLIVersionFlagAndFormatting(t *testing.T) {
+	opts, out, code, err := ParseCLIFlags([]string{"-version"})
+	if err != nil || code != 0 || !opts.Version || out != "" {
+		t.Fatalf("ParseCLIFlags([-version]) = (%+v, out=%q, code=%d, err=%v)", opts, out, code, err)
+	}
+
+	formatted := FormatVersionString(AppVersion, "windows", "amd64")
+	want := fmt.Sprintf("Soide v%s (windows/amd64)\n", AppVersion)
+	if formatted != want {
+		t.Fatalf("FormatVersionString = %q, want %q", formatted, want)
+	}
+
+	var events []string
+	var stdoutBuf bytes.Buffer
+	ret := WriteFlagResult(
+		formatted,
+		0,
+		func() bool {
+			events = append(events, "attach")
+			return true
+		},
+		func() io.Writer {
+			events = append(events, "getOut")
+			return &stdoutBuf
+		},
+	)
+	if ret != 0 {
+		t.Fatalf("WriteFlagResult(-version) = %d, want 0", ret)
+	}
+	if !reflect.DeepEqual(events, []string{"attach", "getOut"}) {
+		t.Fatalf("WriteFlagResult(-version) attach order = %v, want [attach getOut]", events)
+	}
+	if stdoutBuf.String() != want {
+		t.Fatalf("stdout output = %q, want %q", stdoutBuf.String(), want)
+	}
 }

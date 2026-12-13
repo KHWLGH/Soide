@@ -4,8 +4,8 @@ package engine
 
 import (
 	"sync"
-	"veilmem/internal/config"
-	"veilmem/internal/winapi"
+	"soide/internal/config"
+	"soide/internal/winapi"
 )
 
 // ProcKey uniquely identifies a process instance, preventing Windows PID reuse collisions.
@@ -39,7 +39,7 @@ type procPolicyOps struct {
 	setPowerThrot func(h uintptr, ctrlMask, stateMask uint32) error
 }
 
-// Ledger maintains an atomic rollback record of every process and OS power/display setting touched by VeilMem.
+// Ledger maintains an atomic rollback record of every process and OS power/display setting touched by Soide.
 type Ledger struct {
 	mu              sync.Mutex
 	procs           map[ProcKey]SavedProcState
@@ -731,7 +731,7 @@ func restoreWithHandle(ops procPolicyOps, h uintptr, orig SavedProcState) {
 	}
 
 	// Reset EcoQoS & timer throttling back to OS-managed defaults first, then re-apply
-	// only the bits that were explicitly controlled prior to VeilMem dyeing.
+	// only the bits that were explicitly controlled prior to Soide dyeing.
 	_ = ops.setPowerThrot(h, winapi.EcoQoSAndTimerMask, 0)
 	_ = ops.setPowerThrot(h, 0, 0)
 	if ctrl := orig.ThrottleCtrlMask & winapi.EcoQoSAndTimerMask; ctrl != 0 {

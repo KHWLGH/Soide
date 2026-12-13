@@ -9,13 +9,14 @@ import (
 	"log"
 	"os"
 	"os/signal"
+	"runtime"
 	"runtime/debug"
 	"syscall"
 	"time"
-	"veilmem/internal/config"
-	"veilmem/internal/engine"
-	"veilmem/internal/ui"
-	"veilmem/internal/winapi"
+	"soide/internal/config"
+	"soide/internal/engine"
+	"soide/internal/ui"
+	"soide/internal/winapi"
 
 	"github.com/egoist/mygo"
 )
@@ -32,6 +33,14 @@ func run() (exitCode int) {
 	if flagErr != nil {
 		return config.WriteFlagResult(flagOut, flagCode, winapi.AttachParentConsole, func() io.Writer { return os.Stderr })
 	}
+	if opts.Version {
+		return config.WriteFlagResult(
+			config.FormatVersionString(config.AppVersion, runtime.GOOS, runtime.GOARCH),
+			0,
+			winapi.AttachParentConsole,
+			func() io.Writer { return os.Stdout },
+		)
+	}
 
 	config.InitConsoleForMode(opts, winapi.AttachParentConsole, winapi.EnsureConsole)
 
@@ -45,7 +54,7 @@ func run() (exitCode int) {
 		TryAcquireMutex: winapi.TryAcquireInstanceMutex,
 	})
 	if lockErr != nil {
-		config.LogEarlyError("[Error] Another VeilMem instance (GUI or headless) is already running: %v", lockErr)
+		config.LogEarlyError("[Error] Another Soide instance (GUI or headless) is already running: %v", lockErr)
 		return 1
 	}
 	if !proceed {
@@ -132,7 +141,7 @@ func run() (exitCode int) {
 			return 1
 		}
 		winapi.OptimizeSelfResources()
-		logger.Printf("[Ready] VeilMem Headless Daemon active. Press [Enter] to reap, [Ctrl+C] to rollback & quit.")
+		logger.Printf("[Ready] Soide Headless Daemon active. Press [Enter] to reap, [Ctrl+C] to rollback & quit.")
 
 		sigCh := make(chan os.Signal, 2)
 		signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
@@ -174,7 +183,7 @@ func printReapReport(r *engine.ReapReport) {
 	if r == nil {
 		return
 	}
-	fmt.Printf("\n=== VeilMem Reap Report (%s | Battery=%v) ===\n", r.Trigger, r.OnBattery)
+	fmt.Printf("\n=== Soide Reap Report (%s | Battery=%v) ===\n", r.Trigger, r.OnBattery)
 	fmt.Printf("  Latency   : Total %.1f ms  (Snapshot %.1f ms | Strip %.1f ms | Purge %.1f ms)\n",
 		float64(r.TotalElapsed.Microseconds())/1000.0,
 		float64(r.SnapshotElapsed.Microseconds())/1000.0,

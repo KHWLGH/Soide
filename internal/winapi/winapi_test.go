@@ -3,10 +3,13 @@
 package winapi
 
 import (
+	"encoding/xml"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"runtime"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -665,7 +668,7 @@ func TestTryAcquireInstanceMutexAndReleaseHandle(t *testing.T) {
 		t.Fatalf("empty mutex name unexpectedly succeeded: h=0x%X err=%v", h, err)
 	}
 
-	mutexName := fmt.Sprintf("Local\\VeilMem_WinapiTest_%d_%d", os.Getpid(), time.Now().UnixNano())
+	mutexName := fmt.Sprintf("Local\\Soide_WinapiTest_%d_%d", os.Getpid(), time.Now().UnixNano())
 	h1, err := TryAcquireInstanceMutex(mutexName)
 	if err != nil || h1 == 0 {
 		t.Fatalf("first TryAcquireInstanceMutex failed: h=0x%X err=%v", h1, err)
@@ -706,4 +709,82 @@ func TestTryAcquireInstanceMutexAndReleaseHandle(t *testing.T) {
 		t.Fatalf("re-acquire after ReleaseHandle failed: h=0x%X err=%v", h3, err3)
 	}
 	ReleaseHandle(h3)
+}
+
+func TestAutostartTaskXMLUserSIDScoping(t *testing.T) {
+	sid := currentUserSID()
+	if !strings.HasPrefix(sid, "S-1-") {
+		t.Fatalf("currentUserSID() = %q, want prefix S-1-", sid)
+	}
+
+	type parsedTask struct {
+		Triggers struct {
+			LogonTrigger struct {
+				Enabled string `xml:"Enabled"`
+				Delay   string `xml:"Delay"`
+				UserId  string `xml:"UserId"`
+			} `xml:"LogonTrigger"`
+		} `xml:"Triggers"`
+		Principals struct {
+			Principal struct {
+				ID        string `xml:"id,attr"`
+				UserId    string `xml:"UserId"`
+				LogonType string `xml:"LogonType"`
+				RunLevel  string `xml:"RunLevel"`
+			} `xml:"Principal"`
+		} `xml:"Principals"`
+		Actions struct {
+			Exec struct {
+				Command          string `xml:"Command"`
+				WorkingDirectory string `xml:"WorkingDirectory"`
+			} `xml:"Exec"`
+		} `xml:"Actions"`
+	}
+
+	decodeTaskXML := func(raw string) parsedTask {
+		t.Helper()
+		dec := xml.NewDecoder(strings.NewReader(raw))
+		dec.CharsetReader = func(_ string, input io.Reader) (io.Reader, error) {
+			return input, nil
+		}
+		var out parsedTask
+		if err := dec.Decode(&out); err != nil {
+			t.Fatalf("failed to parse task XML: %v\n%s", err, raw)
+		}
+		return out
+	}
+
+	xmlWithSID := buildTaskXML(`C:\App & Test\soide.exe`, `C:\App & Test`, sid)
+	parsed := decodeTaskXML(xmlWithSID)
+	if parsed.Triggers.LogonTrigger.UserId != sid {
+		t.Fatalf("LogonTrigger.UserId = %q, want %q", parsed.Triggers.LogonTrigger.UserId, sid)
+	}
+	if parsed.Principals.Principal.UserId != sid {
+		t.Fatalf("Principal.UserId = %q, want %q", parsed.Principals.Principal.UserId, sid)
+	}
+	if parsed.Actions.Exec.Command != `"C:\App & Test\soide.exe"` || parsed.Actions.Exec.WorkingDirectory != `C:\App & Test` {
+		t.Fatalf("unexpected Exec command/workdir: %+v", parsed.Actions.Exec)
+	}
+
+	// Verify XSD element ordering inside LogonTrigger and Principal.
+	ltStart := strings.Index(xmlWithSID, "<LogonTrigger>")
+	ltEnd := strings.Index(xmlWithSID, "</LogonTrigger>")
+	ltBody := xmlWithSID[ltStart:ltEnd]
+	if !(strings.Index(ltBody, "<Delay>") < strings.Index(ltBody, "<UserId>")) {
+		t.Fatalf("LogonTrigger must place <Delay> before <UserId>:\n%s", ltBody)
+	}
+
+	prStart := strings.Index(xmlWithSID, `<Principal id="Author">`)
+	prEnd := strings.Index(xmlWithSID, "</Principal>")
+	prBody := xmlWithSID[prStart:prEnd]
+	if !(strings.Index(prBody, "<UserId>") < strings.Index(prBody, "<LogonType>")) {
+		t.Fatalf("Principal must place <UserId> before <LogonType>:\n%s", prBody)
+	}
+
+	// Empty userID fallback must omit <UserId> while staying valid XML.
+	xmlNoSID := buildTaskXML(`C:\Soide\soide.exe`, `C:\Soide`, "")
+	if strings.Contains(xmlNoSID, "<UserId>") {
+		t.Fatalf("empty userID must omit <UserId>:\n%s", xmlNoSID)
+	}
+	_ = decodeTaskXML(xmlNoSID)
 }

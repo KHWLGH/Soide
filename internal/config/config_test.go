@@ -190,7 +190,7 @@ func TestDataDirCachedWithSyncOnce(t *testing.T) {
 	calls := 0
 	resetDataDirCacheForTest(t, func() string {
 		calls++
-		return `C:\Temp\VeilMemTestCache`
+		return `C:\Temp\SoideTestCache`
 	})
 
 	const workers = 16
@@ -209,7 +209,7 @@ func TestDataDirCachedWithSyncOnce(t *testing.T) {
 		t.Fatalf("resolveDataDir called %d times, want exactly 1", calls)
 	}
 	for i, got := range results {
-		if got != `C:\Temp\VeilMemTestCache` {
+		if got != `C:\Temp\SoideTestCache` {
 			t.Fatalf("worker %d got %q, want cached path", i, got)
 		}
 	}
