@@ -59,6 +59,7 @@ func (s *Shell) renderAboutTab(c *ui.Context) {
 			// Card 2: Runtime & Paths (compact key-value rows)
 			ui.Column(c).FillWidth().Padding(14, 18).Gap(9).Radius(10).Background(cardBg(t)).Border(1, t.Border).Children(func() {
 				metricRow(c, "版本与架构", fmt.Sprintf("v%s (Windows %s)", config.AppVersion, runtime.GOARCH))
+				metricRow(c, "开源协议", "MPL-2.0")
 				metricRow(c, "编译运行时", runtime.Version())
 				metricRow(c, "系统物理内存", memText)
 
@@ -106,6 +107,7 @@ func (s *Shell) buildAboutDiagnosticsText(memText, elevText, logPath string) str
 	}
 	lines := []string{
 		fmt.Sprintf("Soide v%s (%s/%s)", config.AppVersion, runtime.GOOS, runtime.GOARCH),
+		"License: MPL-2.0",
 		fmt.Sprintf("Runtime: %s", runtime.Version()),
 		fmt.Sprintf("Memory: %s (Load %d%%)", memText, s.memStatus.MemoryLoad),
 		fmt.Sprintf("Privilege: %s", elevText),

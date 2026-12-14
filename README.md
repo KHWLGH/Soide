@@ -9,10 +9,18 @@
   </p>
 
   <p>
-    <a href="#快速开始"><img src="https://img.shields.io/badge/platform-Windows%2010%20%7C%2011%20x64-0078D4?style=flat-square&labelColor=1E293B" alt="Platform Windows 10/11 x64" /></a>
     <a href="docs/DEVELOPMENT.md"><img src="https://img.shields.io/badge/Go-1.27%2B%20(CGO__ENABLED%3D0)-00ADD8?style=flat-square&labelColor=1E293B&logo=go&logoColor=white" alt="Go 1.27+ Pure Go" /></a>
-    <a href="https://github.com/egoist/mygo"><img src="https://img.shields.io/badge/UI-egoist%2Fmygo%20D3D11%20%C2%B7%20Mica-0EA5E9?style=flat-square&labelColor=1E293B" alt="egoist/mygo D3D11 Mica" /></a>
+    <a href="https://github.com/egoist/mygo"><img src="https://img.shields.io/badge/UI-egoist%2Fmygo-0EA5E9?style=flat-square&labelColor=1E293B" alt="egoist/mygo" /></a>
+    <a href="#技术栈与架构概览"><img src="https://img.shields.io/badge/Render-Direct3D%2011%20%C2%B7%20Mica-38BDF8?style=flat-square&labelColor=1E293B" alt="Direct3D 11 Mica" /></a>
+    <a href="docs/ARCHITECTURE.md"><img src="https://img.shields.io/badge/WinAPI-Win32%20%C2%B7%20NTDLL%20%C2%B7%20COM-6366F1?style=flat-square&labelColor=1E293B" alt="Win32 NTDLL COM" /></a>
+    <br />
+    <a href="#快速开始"><img src="https://img.shields.io/badge/platform-Windows%2010%20%7C%2011%20x64-0078D4?style=flat-square&labelColor=1E293B" alt="Platform Windows 10/11 x64" /></a>
     <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/version-v0.1.0-0D9488?style=flat-square&labelColor=1E293B" alt="Version v0.1.0" /></a>
+    <a href="LICENSE"><img src="https://img.shields.io/badge/license-MPL--2.0-F97316?style=flat-square&labelColor=1E293B" alt="License MPL-2.0" /></a>
+    <a href="https://github.com/KHWLGH/Soide/stargazers"><img src="https://img.shields.io/github/stars/KHWLGH/Soide?style=flat-square&labelColor=1E293B&color=EAB308&logo=github" alt="GitHub Stars" /></a>
+    <a href="https://github.com/KHWLGH/Soide/releases"><img src="https://img.shields.io/github/downloads/KHWLGH/Soide/total?style=flat-square&labelColor=1E293B&color=10B981&label=downloads" alt="GitHub Downloads" /></a>
+    <a href="https://github.com/KHWLGH/Soide/issues"><img src="https://img.shields.io/github/issues/KHWLGH/Soide?style=flat-square&labelColor=1E293B&color=3B82F6&label=issues" alt="GitHub Issues" /></a>
+    <a href="https://github.com/KHWLGH/Soide/commits/main"><img src="https://img.shields.io/github/last-commit/KHWLGH/Soide?style=flat-square&labelColor=1E293B&color=8B5CF6&label=last%20commit" alt="GitHub Last Commit" /></a>
   </p>
 
   <p>
@@ -178,6 +186,10 @@ go build -trimpath -ldflags="-s -w -H=windowsgui" -o dist\soide.exe ./cmd/soide
 | [技术架构](docs/ARCHITECTURE.md) | 目录与模块划分、事件驱动并发模型、内存收割与退避冷却、物理控载引擎、零扰保护及零 CGO 系统边界 |
 | [开发与构建](docs/DEVELOPMENT.md) | 环境准备、`build.ps1` 与 PE `.syso` 原理、应用图标更新脚本、测试分布与发版更新日志流程 |
 | [更新日志](CHANGELOG.md) | 版本发布索引与各版本变更正文（[Unreleased](changelog/unreleased/zh-CN.md) · [0.1.0](changelog/0.1.0/zh-CN.md)） |
+
+## 开源协议
+
+本项目基于 [Mozilla Public License 2.0 (MPL-2.0)](LICENSE) 开源发布：允许自由使用、分发与集成，但对原有源码文件所作的修改在对外分发时需继续以 MPL-2.0 公开对应源文件。
 
 ## 致谢
 

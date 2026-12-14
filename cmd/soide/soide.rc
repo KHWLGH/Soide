@@ -20,6 +20,7 @@ BEGIN
             VALUE "FileDescription",  "Soide Memory Cleaner and Battery Saver"
             VALUE "FileVersion",      "0.1.0.0"
             VALUE "InternalName",     "soide.exe"
+            VALUE "LegalCopyright",   "Copyright (c) 2026 KHWLGH (MPL-2.0)"
             VALUE "OriginalFilename", "soide.exe"
             VALUE "ProductName",      "Soide"
             VALUE "ProductVersion",   "0.1.0"
