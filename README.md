@@ -141,6 +141,14 @@ flowchart LR
 
 ## 快速开始
 
+### 直接下载（推荐）
+
+前往 [GitHub Releases](https://github.com/KHWLGH/Soide/releases/latest) 下载便携压缩包 `Soide-vX.Y.Z-windows-amd64.zip`，解压到任意目录后直接双击 `soide.exe` 即可运行（免安装，支持对照同页 `SHA256SUMS.txt` 校验文件完整性）。
+
+> [!NOTE]
+> - 首次启动会弹出 Windows **UAC 管理员权限请求**，用于启用内核级内存列表清理与进程工作集限额。
+> - 个人开源项目未购买商业代码签名证书，新版本初次下载时 Windows SmartScreen 可能弹出「未知发布者」蓝框提示：点击 **「更多信息 → 仍要运行」** 即可，也可对照源码按下方步骤自行编译验证。
+
 ### 从源码构建
 
 **环境要求：** Windows 10 / 11 (x64) · Go 1.27+（仓库已内嵌预编译 `.syso` 资源与 `go.sum`，常规编译无需 Visual Studio 或 Windows SDK）
