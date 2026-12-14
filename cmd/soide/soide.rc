@@ -16,6 +16,7 @@ BEGIN
     BEGIN
         BLOCK "040904B0"
         BEGIN
+            VALUE "Comments",         "Open-source Windows memory optimizer (https://github.com/KHWLGH/Soide)"
             VALUE "CompanyName",      "Soide"
             VALUE "FileDescription",  "Soide Memory Cleaner and Battery Saver"
             VALUE "FileVersion",      "0.1.0.0"

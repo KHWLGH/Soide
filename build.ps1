@@ -157,7 +157,8 @@ if ($needsResBuild) {
     }
 }
 
-$ldflags = "-s -w"
+# 仅省略 DWARF 调试段（-w），保留 PE COFF 符号表（不加 -s），以降低杀毒引擎对剥壳 Go 程序的启发式误报
+$ldflags = "-w"
 if (-not $Console) {
     # 默认隐藏控制台黑框（-once / -headless / -h 会自动挂载并重绑父终端输入输出）
     $ldflags += " -H=windowsgui"
@@ -175,7 +176,7 @@ $outExe = Join-Path $distDir "soide.exe"
 Write-Host "[Soide] Building Windows x64 Native D3D11/Mica binary (CGO_ENABLED=0)..." -ForegroundColor Cyan
 Push-Location $repoRoot
 try {
-    go build -buildvcs=false -trimpath -ldflags="$ldflags" -o $outExe ./cmd/soide
+    go build -trimpath -ldflags="$ldflags" -o $outExe ./cmd/soide
     if ($LASTEXITCODE -ne 0) {
         throw "go build failed with exit code $LASTEXITCODE"
     }

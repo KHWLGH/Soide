@@ -796,3 +796,41 @@ func TestOpenURLRejectsUnsafeSchemes(t *testing.T) {
 		}
 	}
 }
+
+func TestAdvapi32PrivilegeLookupAndValidation(t *testing.T) {
+	cases := []struct {
+		id   uint32
+		want string
+	}{
+		{SeIncreaseQuotaPrivilege, "SeIncreaseQuotaPrivilege"},
+		{SeProfileSingleProcessPrivilege, "SeProfileSingleProcessPrivilege"},
+		{SeDebugPrivilege, "SeDebugPrivilege"},
+	}
+	for _, tc := range cases {
+		name, err := privilegeName(tc.id)
+		if err != nil || name != tc.want {
+			t.Fatalf("privilegeName(%d) = (%q, %v), want (%q, nil)", tc.id, name, err, tc.want)
+		}
+		luid, err := lookupPrivilegeLUID(name)
+		if err != nil {
+			t.Fatalf("lookupPrivilegeLUID(%s) failed: %v", name, err)
+		}
+		if luid.LowPart == 0 && luid.HighPart == 0 {
+			t.Fatalf("lookupPrivilegeLUID(%s) returned zero LUID", name)
+		}
+	}
+
+	if _, err := privilegeName(99999); err == nil {
+		t.Fatal("expected error for unsupported privilege id")
+	}
+	if err := adjustPrivilege(99999, true); err == nil {
+		t.Fatal("expected adjustPrivilege error for unsupported privilege id")
+	}
+
+	// Verify AdjustTokenPrivileges checks ERROR_NOT_ALL_ASSIGNED properly on standard tokens
+	// and succeeds cleanly when elevated.
+	err := adjustPrivilege(SeProfileSingleProcessPrivilege, true)
+	if err != nil && !errors.Is(err, errorNotAllAssigned) {
+		t.Fatalf("adjustPrivilege(SeProfileSingleProcessPrivilege) unexpected error: %v", err)
+	}
+}

@@ -21,7 +21,6 @@ var (
 
 	procNtQuerySystemInformation   = modNtdll.NewProc("NtQuerySystemInformation")
 	procNtSetSystemInformation     = modNtdll.NewProc("NtSetSystemInformation")
-	procRtlAdjustPrivilege         = modNtdll.NewProc("RtlAdjustPrivilege")
 	procOpenProcess                = modKernel32.NewProc("OpenProcess")
 	procCloseHandle                = modKernel32.NewProc("CloseHandle")
 	procGetCurrentProcess          = modKernel32.NewProc("GetCurrentProcess")

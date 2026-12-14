@@ -9,7 +9,7 @@
 
 ## 变更
 
-- **统一构建输出目录与精简「关于」视图**：[`build.ps1`](../../build.ps1) 默认将编译产物输出至 `dist\soide.exe`（与源码根隔离）；精简「关于」页卡片排版，展示核心版本、运行时、内存与路径信息。
+- **统一构建输出目录、PE 符号表与精简「关于」视图**：[`build.ps1`](../../build.ps1) 默认将编译产物输出至 `dist\soide.exe`（与源码根隔离），构建参数改为 `-w`（保留 PE COFF 符号表与 Git VCS 构建元信息）并在 `soide.rc` 补充项目仓库 `Comments` 元数据，降低安全软件启发式误报；特权启用流程由未公开的 `ntdll!RtlAdjustPrivilege` 切换为标准公开 `advapi32.dll` API（`OpenProcessToken` + `LookupPrivilegeValueW` + `AdjustTokenPrivileges`）；精简「关于」页卡片排版，展示核心版本、运行时、内存与路径信息。
 - **免 UAC 开机自启任务绑定当前用户 SID**：Task Scheduler 2.0 XML 在 `LogonTrigger` 与 `Principal` 中显式写入当前进程令牌的用户 SID，避免多用户环境下触发或权限归属歧义。
 
 ## 修复

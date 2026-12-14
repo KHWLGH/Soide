@@ -21,9 +21,17 @@ const (
 	taskCreateOrUpdate uintptr = 6
 	taskLogonInteractiveToken uintptr = 3
 	clsctxInprocServer uintptr = 0x1
+
+	tokenQueryPrivilegeAdjust uint32        = syscall.TOKEN_ADJUST_PRIVILEGES | syscall.TOKEN_QUERY
+	sePrivilegeEnabled        uint32        = 0x00000002
+	errorNotAllAssigned       syscall.Errno = 1300
 )
 
 var (
+	modAdvapi32               = syscall.NewLazyDLL("advapi32.dll")
+	procLookupPrivilegeValueW = modAdvapi32.NewProc("LookupPrivilegeValueW")
+	procAdjustTokenPrivileges = modAdvapi32.NewProc("AdjustTokenPrivileges")
+
 	modOleAut32        = syscall.NewLazyDLL("oleaut32.dll")
 	procSysAllocString = modOleAut32.NewProc("SysAllocString")
 	procSysFreeString  = modOleAut32.NewProc("SysFreeString")
@@ -31,6 +39,21 @@ var (
 	clsidTaskScheduler = GUID{0x0F87369F, 0xA4E5, 0x4CFC, [8]byte{0xBD, 0x3E, 0x73, 0xE6, 0x15, 0x45, 0x72, 0xDD}}
 	iidITaskService    = GUID{0x2FABA4C7, 0x4DA9, 0x4013, [8]byte{0x96, 0x97, 0x20, 0xCC, 0x3F, 0xD4, 0x0F, 0x85}}
 )
+
+type winLUID struct {
+	LowPart  uint32
+	HighPart int32
+}
+
+type luidAndAttributes struct {
+	Luid       winLUID
+	Attributes uint32
+}
+
+type tokenPrivileges struct {
+	PrivilegeCount uint32
+	Privileges     [1]luidAndAttributes
+}
 
 type comVariant struct {
 	vt       uint16
@@ -41,6 +64,9 @@ type comVariant struct {
 func init() {
 	if sz := unsafe.Sizeof(comVariant{}); sz != 24 {
 		panic(fmt.Sprintf("winapi: comVariant x64 size mismatch: got %d, want 24", sz))
+	}
+	if sz := unsafe.Sizeof(tokenPrivileges{}); sz != 16 {
+		panic(fmt.Sprintf("winapi: tokenPrivileges x64 size mismatch: got %d, want 16", sz))
 	}
 }
 
@@ -65,20 +91,83 @@ func EnableRequiredPrivileges() error {
 	return enableRequiredPrivilegesWith(adjustPrivilege)
 }
 
-func adjustPrivilege(priv uint32, enable bool) error {
-	var enableByte byte
-	if enable {
-		enableByte = 1
+func privilegeName(priv uint32) (string, error) {
+	switch priv {
+	case SeIncreaseQuotaPrivilege:
+		return "SeIncreaseQuotaPrivilege", nil
+	case SeProfileSingleProcessPrivilege:
+		return "SeProfileSingleProcessPrivilege", nil
+	case SeDebugPrivilege:
+		return "SeDebugPrivilege", nil
+	default:
+		return "", fmt.Errorf("unsupported privilege id: %d", priv)
 	}
-	var prevState byte
-	status, _, _ := procRtlAdjustPrivilege.Call(
-		uintptr(priv),
-		uintptr(enableByte),
+}
+
+func lookupPrivilegeLUID(name string) (winLUID, error) {
+	u16, err := syscall.UTF16PtrFromString(name)
+	if err != nil {
+		return winLUID{}, err
+	}
+	var luid winLUID
+	r1, _, callErr := procLookupPrivilegeValueW.Call(
 		0,
-		uintptr(unsafe.Pointer(&prevState)),
+		uintptr(unsafe.Pointer(u16)),
+		uintptr(unsafe.Pointer(&luid)),
 	)
-	if status != StatusSuccess {
-		return fmt.Errorf("RtlAdjustPrivilege(%d) NTSTATUS 0x%X", priv, uint32(status))
+	if r1 == 0 {
+		return winLUID{}, fmt.Errorf("LookupPrivilegeValueW(%s) failed: %w", name, callErr)
+	}
+	return luid, nil
+}
+
+func adjustPrivilege(priv uint32, enable bool) error {
+	name, err := privilegeName(priv)
+	if err != nil {
+		return err
+	}
+	luid, err := lookupPrivilegeLUID(name)
+	if err != nil {
+		return err
+	}
+
+	hProc, err := syscall.GetCurrentProcess()
+	if err != nil {
+		return fmt.Errorf("GetCurrentProcess failed: %w", err)
+	}
+	var token syscall.Token
+	if err := syscall.OpenProcessToken(hProc, tokenQueryPrivilegeAdjust, &token); err != nil {
+		return fmt.Errorf("OpenProcessToken(%s) failed: %w", name, err)
+	}
+	defer token.Close()
+
+	var attrs uint32
+	if enable {
+		attrs = sePrivilegeEnabled
+	}
+	tp := tokenPrivileges{
+		PrivilegeCount: 1,
+		Privileges: [1]luidAndAttributes{
+			{
+				Luid:       luid,
+				Attributes: attrs,
+			},
+		},
+	}
+
+	r1, _, callErr := procAdjustTokenPrivileges.Call(
+		uintptr(token),
+		0,
+		uintptr(unsafe.Pointer(&tp)),
+		0,
+		0,
+		0,
+	)
+	if r1 == 0 {
+		return fmt.Errorf("AdjustTokenPrivileges(%s) failed: %w", name, callErr)
+	}
+	if errno, ok := callErr.(syscall.Errno); ok && errno != 0 {
+		return fmt.Errorf("AdjustTokenPrivileges(%s) failed: %w", name, errno)
 	}
 	return nil
 }
@@ -308,7 +397,7 @@ func buildTaskXML(exePath, workDir, userID string) string {
 	return fmt.Sprintf(`<?xml version="1.0" encoding="UTF-16"?>
 <Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
   <RegistrationInfo>
-    <Description>Soide Native Memory Governor and Battery Saver (UAC-Free Tray Autostart)</Description>
+    <Description>Soide Native Memory Governor and Battery Saver (Logon Autostart)</Description>
   </RegistrationInfo>
   <Triggers>
     <LogonTrigger>

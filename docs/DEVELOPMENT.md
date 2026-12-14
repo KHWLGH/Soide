@@ -46,7 +46,7 @@ powershell -ExecutionPolicy Bypass -File .\build.ps1 -Version "0.2.0"
 
 ```powershell
 $env:CGO_ENABLED = "0"
-go build -buildvcs=false -trimpath -ldflags="-s -w -H=windowsgui" -o dist\soide.exe ./cmd/soide
+go build -trimpath -ldflags="-w -H=windowsgui" -o dist\soide.exe ./cmd/soide
 ```
 
 > [!NOTE]
