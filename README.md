@@ -35,7 +35,7 @@
 
 ## 项目简介
 
-**Soide** 是一款面向 Windows 10 / 11 x64 的纯原生系统资源治理工具，基于 **Go（`CGO_ENABLED=0`）** 与 [`egoist/mygo`](https://github.com/egoist/mygo) Direct3D 11 / Mica 引擎构建，不依赖 WebView、Electron 或外部运行库，单文件体积约 **13 MB**。
+**Soide** 是一款面向 Windows 10 / 11 x64 的纯原生系统资源治理工具，基于 **Go（`CGO_ENABLED=0`）** 与 [`egoist/mygo`](https://github.com/egoist/mygo) Direct3D 11 / Mica 引擎构建，不依赖 WebView、Electron 或外部运行库，单文件体积约 **15 MB**。
 
 它将 **9 项内核级内存清理**、**事件驱动后台 EcoQoS 节能与离电深省**、**无 OOM 物理内存控载限额** 与 **WSL2 页缓存按需释放** 整合在同一轻量守护进程中。在持续削减冗余占用与后台发热的同时，通过全屏游戏检测、全设备音视频感知、前台进程树保护与内置微白名单保持前台零打扰，并在退出或异常恢复时执行全量无损回滚。
 

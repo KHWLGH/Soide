@@ -464,6 +464,15 @@ func OpenFolderInExplorer(dirPath string) error {
 	return nil
 }
 
+// OpenURL opens an HTTP or HTTPS URL in the user's default browser via ShellExecuteW.
+func OpenURL(rawURL string) error {
+	trimmed := strings.TrimSpace(rawURL)
+	if !strings.HasPrefix(trimmed, "https://") && !strings.HasPrefix(trimmed, "http://") {
+		return fmt.Errorf("unsupported URL scheme: %q", rawURL)
+	}
+	return OpenFolderInExplorer(trimmed)
+}
+
 func RelaunchElevated(exePath string, args string) error {
 	verb, err := syscall.UTF16PtrFromString("runas")
 	if err != nil {

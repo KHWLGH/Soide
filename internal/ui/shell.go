@@ -3,6 +3,7 @@
 package ui
 
 import (
+	"context"
 	"fmt"
 	"log"
 	"os"
@@ -84,6 +85,16 @@ const (
 	rowActionReliefWSL
 )
 
+type updateCheckState uint8
+
+const (
+	updateIdle updateCheckState = iota
+	updateChecking
+	updateUpToDate
+	updateAvailable
+	updateError
+)
+
 type pendingRowAction struct {
 	kind  pendingRowActionKind
 	key   engine.ProcKey
@@ -135,6 +146,7 @@ type Shell struct {
 	explicitQuit      atomic.Bool
 	reapBusy          atomic.Bool
 	wslBusy           atomic.Bool
+	updateCheckBusy   atomic.Bool
 	autostartBusy     atomic.Bool
 	procSnapBusy      atomic.Bool
 	procSnapQueued    atomic.Bool
@@ -170,6 +182,8 @@ type Shell struct {
 	activeRuleCapMBHook  func(key engine.ProcKey) (int, int)
 	invalidateWinHook    func()
 	wslReliefHook        func(onBattery bool, thresholdMB float64) (float64, bool, error)
+	checkUpdateHook      func(ctx context.Context, currentVersion string) (config.UpdateCheckResult, error)
+	openURLHook          func(rawURL string) error
 
 	// View state (read/mutated strictly on MyGo main thread)
 	activeTab          int // 0=概览, 1=进程, 2=名单, 3=日志, 4=设置
@@ -245,10 +259,14 @@ type Shell struct {
 	logFilterKind int
 	logSearch     string
 
-	exclusionsEdit  string
-	hotkeyEdit      string
-	hotkeyErr       string
-	intervalMinEdit string
+	exclusionsEdit   string
+	hotkeyEdit       string
+	hotkeyErr        string
+	intervalMinEdit  string
+	updateState      updateCheckState
+	updateLatestVer  string
+	updateReleaseURL string
+	updateStatusMsg  string
 }
 
 func NewShell(
@@ -844,6 +862,84 @@ func (s *Shell) TriggerWSLReliefAsync() {
 			s.invalidateFlyout()
 		})
 	}(wslThresh)
+}
+
+func (s *Shell) openURL(rawURL string) error {
+	if s.openURLHook != nil {
+		return s.openURLHook(rawURL)
+	}
+	return winapi.OpenURL(rawURL)
+}
+
+func (s *Shell) TriggerUpdateCheckAsync() {
+	if s.explicitQuit.Load() || !s.updateCheckBusy.CompareAndSwap(false, true) {
+		return
+	}
+	currentVer := config.AppVersion
+	hook := s.checkUpdateHook
+
+	go func(cur string, checkFn func(context.Context, string) (config.UpdateCheckResult, error)) {
+		defer s.updateCheckBusy.Store(false)
+		defer func() {
+			if r := recover(); r != nil {
+				s.logf("[PanicGuard] UpdateCheck panicked (%v):\n%s", r, string(debug.Stack()))
+			}
+		}()
+
+		var (
+			res config.UpdateCheckResult
+			err error
+		)
+		if checkFn != nil {
+			res, err = checkFn(context.Background(), cur)
+		} else {
+			res, err = config.CheckLatestRelease(context.Background(), cur)
+		}
+
+		s.runOnUI(func() {
+			if s.explicitQuit.Load() {
+				return
+			}
+			if err != nil {
+				s.updateState = updateError
+				s.updateLatestVer = ""
+				s.updateReleaseURL = config.ReleasesURL
+				s.updateStatusMsg = err.Error()
+				if s.hasOpenWindow() {
+					s.pendingToast = "检查更新失败：" + err.Error()
+				}
+			} else if res.NoReleaseYet {
+				s.updateState = updateUpToDate
+				s.updateLatestVer = res.CurrentVersion
+				s.updateReleaseURL = config.ReleasesURL
+				s.updateStatusMsg = fmt.Sprintf("当前 v%s（仓库暂未发布正式 Release）", res.CurrentVersion)
+				if s.hasOpenWindow() {
+					s.pendingToast = "仓库暂未发布正式 Release"
+				}
+			} else if res.HasUpdate {
+				s.updateState = updateAvailable
+				s.updateLatestVer = res.LatestVersion
+				s.updateReleaseURL = res.ReleaseURL
+				if res.PublishedAt != "" {
+					s.updateStatusMsg = fmt.Sprintf("可更新至 v%s（发布于 %s）", res.LatestVersion, res.PublishedAt)
+				} else {
+					s.updateStatusMsg = fmt.Sprintf("可更新至 v%s", res.LatestVersion)
+				}
+				if s.hasOpenWindow() {
+					s.pendingToast = fmt.Sprintf("发现新版本 v%s", res.LatestVersion)
+				}
+			} else {
+				s.updateState = updateUpToDate
+				s.updateLatestVer = res.LatestVersion
+				s.updateReleaseURL = res.ReleaseURL
+				s.updateStatusMsg = fmt.Sprintf("当前已是最新版本 v%s", res.CurrentVersion)
+				if s.hasOpenWindow() {
+					s.pendingToast = "当前已是最新版本"
+				}
+			}
+			s.invalidateWindow()
+		})
+	}(currentVer, hook)
 }
 
 func (s *Shell) initSystemTray() {

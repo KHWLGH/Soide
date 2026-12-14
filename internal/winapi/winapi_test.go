@@ -788,3 +788,11 @@ func TestAutostartTaskXMLUserSIDScoping(t *testing.T) {
 	}
 	_ = decodeTaskXML(xmlNoSID)
 }
+
+func TestOpenURLRejectsUnsafeSchemes(t *testing.T) {
+	for _, bad := range []string{"", "cmd.exe", "file:///C:/Windows/win.ini", "javascript:alert(1)", "ftp://example.com"} {
+		if err := OpenURL(bad); err == nil {
+			t.Errorf("OpenURL(%q) succeeded, expected scheme error", bad)
+		}
+	}
+}

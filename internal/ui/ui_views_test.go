@@ -3,6 +3,7 @@
 package ui
 
 import (
+	"context"
 	"errors"
 	"image/png"
 	"os"
@@ -63,6 +64,8 @@ func TestAllVectorSVGIconsSupported(t *testing.T) {
 		"icoBell":           icoBell,
 		"icoSparkles":       icoSparkles,
 		"icoInfo":           icoInfo,
+		"icoStar":           icoStar,
+		"icoExternalLink":   icoExternalLink,
 	}
 	for name, svg := range all {
 		if svg == nil {
@@ -315,7 +318,9 @@ func TestShellViewsRenderAcrossAllTabs(t *testing.T) {
 					t.Fatalf("settings tab missing expected sections/controls at %v", size)
 				}
 			case 5:
-				if !tt.HasText("复制信息") || !tt.HasText("版本与架构") || !tt.HasText("MPL-2.0") || !tt.HasText("打开目录") || !tt.HasText("查看日志") || !tt.HasText("开源致谢") {
+				if !tt.HasText("检查更新") || !tt.HasText("复制信息") || !tt.HasText("开源仓库与支持") ||
+					!tt.HasText("去 GitHub 点亮 Star") || !tt.HasText("版本与架构") ||
+					!tt.HasText("MPL-2.0") || !tt.HasText("打开目录") || !tt.HasText("查看日志") || !tt.HasText("开源致谢") {
 					t.Fatalf("about tab missing expected sections at %v", size)
 				}
 			}
@@ -1259,5 +1264,72 @@ func TestTriggerWSLReliefAsyncNoRaceAndAutostartBusyReset(t *testing.T) {
 			t.Fatal("autostartBusy stayed stuck true when uiRunner dropped callback")
 		}
 		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+func TestAboutRepoStarAndUpdateCheckFlow(t *testing.T) {
+	s := newTestShell(t, config.Default())
+	s.setActiveTab(5) // 关于
+
+	var opened []string
+	s.openURLHook = func(rawURL string) error {
+		opened = append(opened, rawURL)
+		return nil
+	}
+	doneCh := make(chan struct{}, 2)
+	s.uiRunner = func(fn func()) {
+		mu := shellUIMutex(s)
+		mu.Lock()
+		defer mu.Unlock()
+		fn()
+		doneCh <- struct{}{}
+	}
+	s.checkUpdateHook = func(ctx context.Context, currentVersion string) (config.UpdateCheckResult, error) {
+		return config.UpdateCheckResult{
+			CurrentVersion: currentVersion,
+			LatestVersion:  "0.2.0",
+			HasUpdate:      true,
+			ReleaseURL:     "https://github.com/KHWLGH/Soide/releases/tag/v0.2.0",
+			PublishedAt:    "2026-12-20",
+		}, nil
+	}
+
+	tt := newTestViewTester(s, 980, 640)
+	tt.Frame()
+
+	// Clicking 去 GitHub 点亮 Star opens the repository URL.
+	if err := tt.Click("去 GitHub 点亮 Star"); err != nil {
+		t.Fatalf("Click(去 GitHub 点亮 Star) failed: %v", err)
+	}
+	tt.Frame()
+	if len(opened) != 1 || opened[0] != config.RepoURL {
+		t.Fatalf("expected repo/star click to open %q, got %v", config.RepoURL, opened)
+	}
+
+	// Clicking 检查更新 triggers async check and reveals 前往下载 button.
+	if err := tt.Click("检查更新"); err != nil {
+		t.Fatalf("Click(检查更新) failed: %v", err)
+	}
+	select {
+	case <-doneCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for TriggerUpdateCheckAsync")
+	}
+	tt.Frame()
+	if !tt.HasText("发现新版本 v0.2.0") || !tt.HasText("前往下载") {
+		t.Fatalf("about tab missing update banner/button after check: state=%d msg=%q", s.updateState, s.updateStatusMsg)
+	}
+	if err := tt.Click("前往下载"); err != nil {
+		t.Fatalf("Click(前往下载) failed: %v", err)
+	}
+	tt.Frame()
+	if len(opened) != 2 || opened[1] != "https://github.com/KHWLGH/Soide/releases/tag/v0.2.0" {
+		t.Fatalf("expected 前往下载 to open release URL, got %v", opened)
+	}
+
+	// Diagnostics text includes MPL-2.0 and Repository URL.
+	diag := s.buildAboutDiagnosticsText("32.0 GB", "管理员模式", s.logPath)
+	if !strings.Contains(diag, "License: MPL-2.0") || !strings.Contains(diag, "Repository: "+config.RepoURL) {
+		t.Fatalf("diagnostics text missing license or repo URL:\n%s", diag)
 	}
 }

@@ -4,7 +4,7 @@
 
 - **项目正式定名为 Soide 并启用全新品牌图标**：模块路径、可执行产物（`dist\soide.exe`）、嵌入式 PE 资源（`cmd/soide/soide.ico` / `soide.manifest` / `soide.rc` / `soide_windows_amd64.syso`）、单实例互斥锁、计划任务名称、配置回退目录（`%APPDATA%\Soide`）与日志文件名（`soide.log`）全面统一为 **Soide**；引入高分辨率 `resources/icon.png`、7 档尺寸 `.ico` 与纯 Go 图标生成脚本 [`scripts/genicon.go`](../../scripts/genicon.go)，窗口、通知与界面内品牌标识全部切换为新图标。
 - **集中化版本信息与 `-version` 命令行参数**：新增 [`internal/config/version.go`](../../internal/config/version.go) 统一维护 `config.AppVersion`，支持命令行 `-version` 输出版本与架构，并在 [`build.ps1`](../../build.ps1) 中支持 `-Version` 编译期注入。
-- **物理控载内存限额引擎与「关于」页面**：重构进程内存限额机制，默认采用无 OOM 崩溃风险的「物理控载（Working Set）」模式（达到限额 88% 自动软回收，支持多进程应用总限额按比例聚合分配），保留 Job Object 虚拟提交「严格硬顶」模式供按需切换；主窗口新增独立的「关于」页面，支持一键复制环境诊断信息及快捷打开配置与日志目录（[使用指南](../../docs/GUIDE.md#进程内存限额物理控载-vs-严格硬顶)）。
+- **物理控载内存限额引擎与「关于」页面**：重构进程内存限额机制，默认采用无 OOM 崩溃风险的「物理控载（Working Set）」模式（达到限额 88% 自动软回收，支持多进程应用总限额按比例聚合分配），保留 Job Object 虚拟提交「严格硬顶」模式供按需切换；主窗口新增独立的「关于」页面，支持一键检查 GitHub Releases 更新、直达仓库主页与点亮 Star、一键复制环境诊断信息及快捷打开配置与日志目录（[使用指南](../../docs/GUIDE.md#进程内存限额物理控载-vs-严格硬顶)）。
 - **结构化文档、开源协议与更新日志体系**：采用 [MPL-2.0](../../LICENSE) 开源协议（同步展示于「关于」页与 PE 版本信息）；拆分撰写 [使用指南](../../docs/GUIDE.md)、[技术架构](../../docs/ARCHITECTURE.md)、[开发与构建指南](../../docs/DEVELOPMENT.md) 与版本索引 [`CHANGELOG.md`](../../CHANGELOG.md)，在 [`README.md`](../../README.md) 与使用指南中补充 2× HiDPI 无头界面预览截图，并记录命名灵感来源（r-906《削いで、》）。
 
 ## 变更
