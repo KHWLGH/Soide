@@ -9,18 +9,16 @@
   </p>
 
   <p>
-    <a href="docs/DEVELOPMENT.md"><img src="https://img.shields.io/badge/Go-1.27%2B%20(CGO__ENABLED%3D0)-00ADD8?style=flat-square&labelColor=1E293B&logo=go&logoColor=white" alt="Go 1.27+ Pure Go" /></a>
-    <a href="https://github.com/egoist/mygo"><img src="https://img.shields.io/badge/UI-egoist%2Fmygo-0EA5E9?style=flat-square&labelColor=1E293B" alt="egoist/mygo" /></a>
-    <a href="#技术栈与架构概览"><img src="https://img.shields.io/badge/Render-Direct3D%2011%20%C2%B7%20Mica-38BDF8?style=flat-square&labelColor=1E293B" alt="Direct3D 11 Mica" /></a>
-    <a href="docs/ARCHITECTURE.md"><img src="https://img.shields.io/badge/WinAPI-Win32%20%C2%B7%20NTDLL%20%C2%B7%20COM-6366F1?style=flat-square&labelColor=1E293B" alt="Win32 NTDLL COM" /></a>
-    <br />
-    <a href="#快速开始"><img src="https://img.shields.io/badge/platform-Windows%2010%20%7C%2011%20x64-0078D4?style=flat-square&labelColor=1E293B" alt="Platform Windows 10/11 x64" /></a>
-    <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/version-v0.1.0-0D9488?style=flat-square&labelColor=1E293B" alt="Version v0.1.0" /></a>
-    <a href="LICENSE"><img src="https://img.shields.io/badge/license-MPL--2.0-F97316?style=flat-square&labelColor=1E293B" alt="License MPL-2.0" /></a>
-    <a href="https://github.com/KHWLGH/Soide/stargazers"><img src="https://img.shields.io/github/stars/KHWLGH/Soide?style=flat-square&labelColor=1E293B&color=EAB308&logo=github" alt="GitHub Stars" /></a>
-    <a href="https://github.com/KHWLGH/Soide/releases"><img src="https://img.shields.io/github/downloads/KHWLGH/Soide/total?style=flat-square&labelColor=1E293B&color=10B981&label=downloads" alt="GitHub Downloads" /></a>
-    <a href="https://github.com/KHWLGH/Soide/issues"><img src="https://img.shields.io/github/issues/KHWLGH/Soide?style=flat-square&labelColor=1E293B&color=3B82F6&label=issues" alt="GitHub Issues" /></a>
-    <a href="https://github.com/KHWLGH/Soide/commits/main"><img src="https://img.shields.io/github/last-commit/KHWLGH/Soide?style=flat-square&labelColor=1E293B&color=8B5CF6&label=last%20commit" alt="GitHub Last Commit" /></a>
+    <a href="docs/DEVELOPMENT.md"><img src="https://img.shields.io/badge/Go-1.27%2B-00ADD8?style=flat&labelColor=1E293B&logo=go&logoColor=white" alt="Go 1.27+" /></a>&nbsp;
+    <a href="https://github.com/egoist/mygo"><img src="https://img.shields.io/badge/UI-egoist%2Fmygo%20%C2%B7%20Mica-0284C7?style=flat&labelColor=1E293B" alt="egoist/mygo Mica" /></a>&nbsp;
+    <a href="docs/ARCHITECTURE.md"><img src="https://img.shields.io/badge/WinAPI-Win32%20%C2%B7%20NTDLL-4F46E5?style=flat&labelColor=1E293B" alt="Win32 NTDLL" /></a>
+  </p>
+
+  <p>
+    <a href="LICENSE"><img src="https://img.shields.io/badge/license-MPL--2.0-475569?style=flat&labelColor=1E293B" alt="License MPL-2.0" /></a>&nbsp;
+    <a href="https://github.com/KHWLGH/Soide/stargazers"><img src="https://img.shields.io/github/stars/KHWLGH/Soide?style=flat&labelColor=1E293B&color=D97706&logo=github" alt="GitHub Stars" /></a>&nbsp;
+    <a href="https://github.com/KHWLGH/Soide/releases"><img src="https://img.shields.io/github/downloads/KHWLGH/Soide/total?style=flat&labelColor=1E293B&color=059669&label=downloads" alt="GitHub Downloads" /></a>&nbsp;
+    <a href="https://github.com/KHWLGH/Soide/issues"><img src="https://img.shields.io/github/issues/KHWLGH/Soide?style=flat&labelColor=1E293B&color=2563EB&label=issues" alt="GitHub Issues" /></a>
   </p>
 
   <p>
