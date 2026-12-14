@@ -790,10 +790,136 @@ func TestAutostartTaskXMLUserSIDScoping(t *testing.T) {
 }
 
 func TestOpenURLRejectsUnsafeSchemes(t *testing.T) {
-	for _, bad := range []string{"", "cmd.exe", "file:///C:/Windows/win.ini", "javascript:alert(1)", "ftp://example.com"} {
+	for _, bad := range []string{
+		"",
+		"cmd.exe",
+		"file:///C:/Windows/win.ini",
+		"javascript:alert(1)",
+		"ftp://example.com",
+		"https://example.com/foo bar",
+		`https://example.com/"quoted"`,
+	} {
 		if err := OpenURL(bad); err == nil {
 			t.Errorf("OpenURL(%q) succeeded, expected scheme error", bad)
 		}
+	}
+}
+
+func TestShellOpenFallbacksAndQuoting(t *testing.T) {
+	if got := quoteWinPathArg(`C:\`); got != `C:\` {
+		t.Fatalf("quoteWinPathArg(C:\\) = %q, want C:\\", got)
+	}
+	cjkDir := `C:\Users\demo\Desktop\一个工具箱+\软件们\系统工具\Soide`
+	if got := quoteWinPathArg(cjkDir); got != `"`+cjkDir+`"` {
+		t.Fatalf("quoteWinPathArg(cjkDir) = %q", got)
+	}
+
+	// Desktop shell preferred first when available (preserves HKCU file manager / AppX editor / non-elevated browser).
+	var desktopCalls, directCalls [][2]string
+	err := openFolderWith(
+		cjkDir,
+		func(file, params string) error {
+			desktopCalls = append(desktopCalls, [2]string{file, params})
+			return nil
+		},
+		func(file, params string) error {
+			directCalls = append(directCalls, [2]string{file, params})
+			return nil
+		},
+	)
+	if err != nil {
+		t.Fatalf("openFolderWith desktop shell failed: %v", err)
+	}
+	if len(desktopCalls) != 1 || desktopCalls[0][0] != cjkDir || len(directCalls) != 0 {
+		t.Fatalf("expected single desktop shell call without direct fallback, got desktop=%+v direct=%+v", desktopCalls, directCalls)
+	}
+
+	// Folder open fallback: when desktop shell is unavailable and direct ShellExecuteW hits elevated HKCU error, falls back to explorer.exe.
+	var calls [][2]string
+	err = openFolderWith(cjkDir, func(string, string) error { return errors.New("desktop shell unavailable") }, func(file, params string) error {
+		calls = append(calls, [2]string{file, params})
+		if len(calls) == 1 {
+			return errors.New("ShellExecuteW(open) failed (code=5): Class not registered")
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("openFolderWith fallback failed: %v", err)
+	}
+	if len(calls) != 2 {
+		t.Fatalf("expected 2 direct exec calls (direct + explorer fallback), got %d: %+v", len(calls), calls)
+	}
+	if !strings.HasSuffix(strings.ToLower(calls[1][0]), "explorer.exe") || calls[1][1] != `"`+cjkDir+`"` {
+		t.Fatalf("unexpected explorer fallback call: %+v", calls[1])
+	}
+
+	// File open (.log): falls back to notepad.exe when desktop shell & direct ShellExecuteW fail,
+	// and further falls back to explorer /select if notepad also fails.
+	calls = nil
+	logFile := cjkDir + `\soide.log`
+	err = openFileWith(logFile, func(string, string) error { return errors.New("desktop shell unavailable") }, func(file, params string) error {
+		calls = append(calls, [2]string{file, params})
+		if len(calls) == 1 {
+			return errors.New("ShellExecuteW(open) failed (code=5): Class not registered")
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("openFileWith notepad fallback failed: %v", err)
+	}
+	if len(calls) != 2 || !strings.HasSuffix(strings.ToLower(calls[1][0]), "notepad.exe") || calls[1][1] != `"`+logFile+`"` {
+		t.Fatalf("unexpected notepad fallback calls: %+v", calls)
+	}
+
+	calls = nil
+	err = openFileWith(logFile, func(string, string) error { return errors.New("desktop shell unavailable") }, func(file, params string) error {
+		calls = append(calls, [2]string{file, params})
+		if len(calls) <= 2 {
+			return errors.New("failed")
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("openFileWith explorer /select fallback failed: %v", err)
+	}
+	if len(calls) != 3 || !strings.HasSuffix(strings.ToLower(calls[2][0]), "explorer.exe") || calls[2][1] != `/select,"`+logFile+`"` {
+		t.Fatalf("unexpected explorer /select fallback calls: %+v", calls)
+	}
+
+	// URL open: falls back to explorer.exe delegation when desktop shell & direct ShellExecuteW fail.
+	calls = nil
+	url := "https://github.com/KHWLGH/Soide"
+	err = openURLWith(url, func(string, string) error { return errors.New("desktop shell unavailable") }, func(file, params string) error {
+		calls = append(calls, [2]string{file, params})
+		if len(calls) == 1 {
+			return errors.New("ShellExecuteW(open) failed (code=5): Class not registered")
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("openURLWith explorer fallback failed: %v", err)
+	}
+	if len(calls) != 2 || !strings.HasSuffix(strings.ToLower(calls[1][0]), "explorer.exe") || calls[1][1] != `"`+url+`"` {
+		t.Fatalf("unexpected URL explorer fallback calls: %+v", calls)
+	}
+}
+
+func TestAcquireDesktopShellDispatch2Live(t *testing.T) {
+	// Skip cleanly in headless CI sessions without an interactive desktop Explorer shell.
+	if hwnd, _, _ := modUser32.NewProc("GetShellWindow").Call(); hwnd == 0 {
+		t.Skip("no interactive desktop shell window")
+	}
+	// Live COM chain verification against desktop explorer.exe without launching any window.
+	err := runInCOMSTA(func() error {
+		pSD2, err := acquireDesktopShellDispatch2()
+		if err != nil {
+			return err
+		}
+		comRelease(pSD2)
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("acquireDesktopShellDispatch2() failed on live desktop: %v", err)
 	}
 }
 

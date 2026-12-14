@@ -440,38 +440,6 @@ func ShowWarningMessageBox(title, text string) {
 	runtime.KeepAlive(mPtr)
 }
 
-func OpenFolderInExplorer(dirPath string) error {
-	verb, err := syscall.UTF16PtrFromString("open")
-	if err != nil {
-		return err
-	}
-	target, err := syscall.UTF16PtrFromString(dirPath)
-	if err != nil {
-		return err
-	}
-	ret, _, callErr := procShellExecuteW.Call(
-		0,
-		uintptr(unsafe.Pointer(verb)),
-		uintptr(unsafe.Pointer(target)),
-		0,
-		0,
-		SwShowNormal,
-	)
-	if ret <= 32 {
-		return fmt.Errorf("ShellExecuteW(open) failed (code=%d): %w", ret, callErr)
-	}
-	return nil
-}
-
-// OpenURL opens an HTTP or HTTPS URL in the user's default browser via ShellExecuteW.
-func OpenURL(rawURL string) error {
-	trimmed := strings.TrimSpace(rawURL)
-	if !strings.HasPrefix(trimmed, "https://") && !strings.HasPrefix(trimmed, "http://") {
-		return fmt.Errorf("unsupported URL scheme: %q", rawURL)
-	}
-	return OpenFolderInExplorer(trimmed)
-}
-
 func RelaunchElevated(exePath string, args string) error {
 	verb, err := syscall.UTF16PtrFromString("runas")
 	if err != nil {

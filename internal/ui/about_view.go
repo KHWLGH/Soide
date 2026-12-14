@@ -158,7 +158,7 @@ func (s *Shell) renderAboutTab(c *ui.Context) {
 					if iconLabelButton(c, icoFileText, "查看日志", false).Padding(4, 10).Clicked() {
 						if _, statErr := os.Stat(logPath); statErr != nil {
 							c.Toast("尚未生成日志文件")
-						} else if err := winapi.OpenFolderInExplorer(logPath); err != nil {
+						} else if err := winapi.OpenFile(logPath); err != nil {
 							c.Toast("无法打开日志: " + err.Error())
 						}
 					}
