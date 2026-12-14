@@ -10,7 +10,7 @@
 
 [简体中文草稿](changelog/unreleased/zh-CN.md)
 
-## [0.1.0] - 2026-12-07
+## [0.1.0] - 2026-12-14
 
 [简体中文](changelog/0.1.0/zh-CN.md)
 
