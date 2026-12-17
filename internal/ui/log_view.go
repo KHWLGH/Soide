@@ -34,17 +34,35 @@ func (s *Shell) renderLogTab(c *ui.Context) {
 		}
 	})
 
-	entries := s.gov.ActivityLog().EntriesNewestFirst()
-	q := strings.ToLower(strings.TrimSpace(s.logSearch))
-	filtered := make([]engine.ActivityEntry, 0, len(entries))
-	for _, e := range entries {
-		if s.logFilterKind > 0 && int(e.Kind)+1 != s.logFilterKind {
-			continue
+	actLog := s.gov.ActivityLog()
+	ver := actLog.Version()
+	if s.logCacheVer != ver || s.logCacheFilter != s.logFilterKind || s.logCacheSearch != s.logSearch || s.logCachedFiltered == nil {
+		entries := actLog.EntriesNewestFirst()
+		q := strings.ToLower(strings.TrimSpace(s.logSearch))
+		filtered := make([]engine.ActivityEntry, 0, len(entries))
+		for _, e := range entries {
+			if s.logFilterKind > 0 && int(e.Kind)+1 != s.logFilterKind {
+				continue
+			}
+			if q != "" && !strings.Contains(strings.ToLower(e.Title), q) && !strings.Contains(strings.ToLower(e.Detail), q) {
+				continue
+			}
+			filtered = append(filtered, e)
 		}
-		if q != "" && !strings.Contains(strings.ToLower(e.Title), q) && !strings.Contains(strings.ToLower(e.Detail), q) {
-			continue
+		s.logCacheVer = ver
+		s.logCacheFilter = s.logFilterKind
+		s.logCacheSearch = s.logSearch
+		s.logCacheTotal = len(entries)
+		s.logCachedFiltered = filtered
+	}
+	filtered := s.logCachedFiltered
+	totalEntries := s.logCacheTotal
+
+	s.logListState.Key = func(row int) any {
+		if row >= 0 && row < len(filtered) {
+			return filtered[row].ID
 		}
-		filtered = append(filtered, e)
+		return row
 	}
 
 	ui.Column(c).Grow(1).MinHeight(0).Radius(10).Background(cardBg(t)).Border(1, t.Border).Children(func() {
@@ -56,44 +74,43 @@ func (s *Shell) renderLogTab(c *ui.Context) {
 					FontSize(12).TextColor(t.TextMuted)
 			})
 		} else {
-			ui.Scroll(c).Grow(1).MinHeight(0).FillWidth().Children(func() {
-				ui.Column(c).FillWidth().Children(func() {
-					for i, e := range filtered {
-						if i > 0 {
-							ui.Divider(c)
-						}
-						ic := icoLeaf
-						tone := t.Success
-						switch e.Kind {
-						case engine.ActivityClean:
-							ic = icoZap
-							tone = t.Accent
-						case engine.ActivityPower:
-							ic = icoBattery
-							tone = t.Warning
-						case engine.ActivityRule:
-							ic = icoShieldChk
-							tone = t.Accent
-						}
+			ui.List(c, &s.logListState, len(filtered), func(i int) {
+				e := filtered[i]
+				ic := icoLeaf
+				tone := t.Success
+				switch e.Kind {
+				case engine.ActivityClean:
+					ic = icoZap
+					tone = t.Accent
+				case engine.ActivityPower:
+					ic = icoBattery
+					tone = t.Warning
+				case engine.ActivityRule:
+					ic = icoShieldChk
+					tone = t.Accent
+				}
 
-						ui.Row(c).Padding(8, 14).AlignItems(ui.Center).Gap(10).Children(func() {
-							ui.Text(c, e.Time.Format("15:04:05")).Width(60).Shrink(0).FontSize(11.5).TextColor(t.TextMuted).SingleLine()
-							statusPill(c, ic, e.Kind.Label(), tone)
-							ui.Column(c).Grow(1).MinWidth(0).Gap(1).Children(func() {
-								ui.Text(c, e.Title).FontSize(12.5).FontWeight(500).SingleLine()
-								if e.Detail != "" {
-									ui.Text(c, e.Detail).FontSize(11).TextColor(t.TextMuted).SingleLine()
-								}
-							})
-						})
+				ui.Column(c).FillWidth().Children(func() {
+					if i > 0 {
+						ui.Divider(c)
 					}
+					ui.Row(c).Padding(8, 14).AlignItems(ui.Center).Gap(10).Children(func() {
+						ui.Text(c, e.Time.Format("15:04:05")).Width(60).Shrink(0).FontSize(11.5).TextColor(t.TextMuted).SingleLine()
+						statusPill(c, ic, e.Kind.Label(), tone)
+						ui.Column(c).Grow(1).MinWidth(0).Gap(1).Children(func() {
+							ui.Text(c, e.Title).FontSize(12.5).FontWeight(500).SingleLine()
+							if e.Detail != "" {
+								ui.Text(c, e.Detail).FontSize(11).TextColor(t.TextMuted).SingleLine()
+							}
+						})
+					})
 				})
-			})
+			}).Grow(1).MinHeight(0).FillWidth()
 		}
 	})
 
 	ui.Row(c).Shrink(0).Padding(8, 12).Radius(10).Background(cardBg(t)).Border(1, t.Border).AlignItems(ui.Center).Children(func() {
-		ui.Text(c, fmt.Sprintf("显示 %d / 共 %d 条内存活动日志（保留最近 300 条）", len(filtered), len(entries))).
+		ui.Text(c, fmt.Sprintf("显示 %d / 共 %d 条内存活动日志（保留最近 300 条）", len(filtered), totalEntries)).
 			FontSize(11.5).TextColor(t.TextMuted).SingleLine()
 	})
 }

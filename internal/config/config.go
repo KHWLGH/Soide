@@ -150,11 +150,24 @@ func IsValidTrayAction(a string) bool {
 	}
 }
 
+// UI backdrop vibrancy modes persisted in config.json.
+const (
+	UIVibrancyAuto  = "auto"  // Default: Windows 11 Mica / Acrylic vibrancy
+	UIVibrancySolid = "solid" // High-FPS opaque solid surface (disables DWM blur overhead)
+)
+
+func IsValidUIVibrancyMode(m string) bool {
+	return m == UIVibrancyAuto || m == UIVibrancySolid
+}
+
 // Config holds user-tunable AC/DC policies, EcoQoS/EnergyStarX controls, cleaning areas,
 // auto-clean triggers, tray telemetry & notifications, Whitelist/Blacklist rule lists,
 // Job Object caps, and WSL2 thresholds.
 type Config struct {
 	ACBackgroundEco             bool           `json:"ac_background_eco"`
+	EnableProBalance            bool           `json:"enable_probalance"`             // Dynamic CPU contention guardian (restrains background CPU spikes immediately)
+	EnableGameTimerBoost        bool           `json:"enable_game_timer_boost"`       // Fullscreen AC 1ms high-precision timer resolution (auto-restored on exit)
+	UIVibrancyMode              string         `json:"ui_vibrancy_mode"`              // "auto" (Mica/Acrylic) or "solid" (high-FPS opaque)
 	EcoPriorityClass            string         `json:"eco_priority_class"`            // "below_normal" or "idle" (Energy Star X style)
 	EcoCPUCeilingPct            float64        `json:"eco_cpu_ceiling_pct"`           // 0 = unlimited (throttle active background hogs too), 1..50 = protect busy jobs
 	HouseKeepingIntervalSec     int            `json:"housekeeping_interval_sec"`     // 0 = disabled, 10..300 = periodic sweep for newly spawned background processes
@@ -200,6 +213,9 @@ type Config struct {
 func Default() Config {
 	return Config{
 		ACBackgroundEco:             true,
+		EnableProBalance:            true,
+		EnableGameTimerBoost:        false,
+		UIVibrancyMode:              UIVibrancyAuto,
 		EcoPriorityClass:            EcoPriorityBelowNormal,
 		EcoCPUCeilingPct:            0, // 0 = unlimited (aligned with Energy Star X; relies on whitelist & audio guard)
 		HouseKeepingIntervalSec:     30,
@@ -457,6 +473,9 @@ func normalizeRules(rules []ProcessRule) []ProcessRule {
 }
 
 func (c *Config) Normalize() {
+	if !IsValidUIVibrancyMode(c.UIVibrancyMode) {
+		c.UIVibrancyMode = UIVibrancyAuto
+	}
 	if !IsValidEcoPriority(c.EcoPriorityClass) {
 		c.EcoPriorityClass = EcoPriorityBelowNormal
 	}

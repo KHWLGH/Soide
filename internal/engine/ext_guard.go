@@ -511,9 +511,15 @@ func (g *ExtGuard) applyPIDCapLocked(
 	lastTrim := existing.lastTrim
 	overBudget := currentPrivWSMB > float64(pidCapMB)*1.05
 	if overBudget && (forceTrimIfOver || lastTrim.IsZero() || now.Sub(lastTrim) >= activeTrimCooldown) {
-		// Flush resident pages first, then immediately re-arm the hard Working Set ceiling so
-		// Windows visibly drops physical RAM right now and holds it under pidCapMB as pages fault back in.
-		_ = ops.emptyWS(hProc)
+		// Trim only the excess pages down to 90% of pidCapMB via a brief hard-cap dip instead of
+		// calling EmptyProcessWorkingSet (which wipes 100% to 0 MB and triggers hard-fault storms).
+		trimCapBytes := wsLimitBytes * 90 / 100
+		if trimCapBytes < 4*1024*1024 {
+			trimCapBytes = 4 * 1024 * 1024
+		}
+		if ops.hardCapWS(hProc, trimCapBytes) != nil {
+			_ = ops.emptyWS(hProc)
+		}
 		_ = ops.hardCapWS(hProc, wsLimitBytes)
 		lastTrim = now
 		trimmed = true
@@ -859,8 +865,22 @@ func (g *ExtGuard) EnforcePersistentCaps(snap *SystemSnapshot) CapEnforcementSum
 
 				if due {
 					if h, err := ops.openQuota(p.Key.PID, p.Key.CreateTime); err == nil && h != 0 {
-						_ = ops.emptyWS(h)
-						_ = ops.hardCapWS(h, uintptr(pidCapMB)*1024*1024)
+						wsLimitBytes := uintptr(pidCapMB) * 1024 * 1024
+						if nearCommit {
+							// Near hard_commit OOM ceiling: aggressive emptyWS flush + re-arm hard cap.
+							_ = ops.emptyWS(h)
+							_ = ops.hardCapWS(h, wsLimitBytes)
+						} else {
+							// Working-set drift only: gently trim excess down to 90% of budget so hot pages stay warm.
+							trimCapBytes := wsLimitBytes * 90 / 100
+							if trimCapBytes < 4*1024*1024 {
+								trimCapBytes = 4 * 1024 * 1024
+							}
+							if ops.hardCapWS(h, trimCapBytes) != nil {
+								_ = ops.emptyWS(h)
+							}
+							_ = ops.hardCapWS(h, wsLimitBytes)
+						}
 						ops.closeHandle(h)
 						summary.Trimmed++
 						g.recordRuleTrim(pat, now)

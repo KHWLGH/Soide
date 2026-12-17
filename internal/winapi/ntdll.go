@@ -21,6 +21,10 @@ var (
 
 	procNtQuerySystemInformation   = modNtdll.NewProc("NtQuerySystemInformation")
 	procNtSetSystemInformation     = modNtdll.NewProc("NtSetSystemInformation")
+	procNtQueryInformationProcess  = modNtdll.NewProc("NtQueryInformationProcess")
+	procNtSetInformationProcess    = modNtdll.NewProc("NtSetInformationProcess")
+	procNtSetTimerResolution       = modNtdll.NewProc("NtSetTimerResolution")
+	procNtQueryTimerResolution     = modNtdll.NewProc("NtQueryTimerResolution")
 	procOpenProcess                = modKernel32.NewProc("OpenProcess")
 	procCloseHandle                = modKernel32.NewProc("CloseHandle")
 	procGetCurrentProcess          = modKernel32.NewProc("GetCurrentProcess")
@@ -108,6 +112,16 @@ const (
 	// PROCESS_INFORMATION_CLASS (Win32 SetProcessInformation / GetProcessInformation)
 	ProcessMemoryPriorityClass  uint32 = 0
 	ProcessPowerThrottlingClass uint32 = 4
+
+	// Native NTDLL PROCESSINFOCLASS for disk I/O scheduling priority
+	ProcessIoPriorityInfoClass uint32 = 33
+
+	// IO_PRIORITY_HINT values for NtQueryInformationProcess / NtSetInformationProcess(ProcessIoPriority)
+	IoPriorityVeryLow  uint32 = 0
+	IoPriorityLow      uint32 = 1
+	IoPriorityNormal   uint32 = 2
+	IoPriorityHigh     uint32 = 3
+	IoPriorityCritical uint32 = 4
 
 	// Memory priority levels
 	MemoryPriorityVeryLow     uint32 = 1
@@ -788,6 +802,76 @@ func SetProcessMemoryPriority(hProcess uintptr, prio uint32) error {
 	return nil
 }
 
+// GetProcessIOPriority queries a process's Windows I/O priority hint via NtQueryInformationProcess(ProcessIoPriority).
+func GetProcessIOPriority(hProcess uintptr) (uint32, error) {
+	if hProcess == 0 {
+		return IoPriorityNormal, fmt.Errorf("invalid process handle")
+	}
+	var ioPrio uint32
+	var retLen uint32
+	r1, _, _ := procNtQueryInformationProcess.Call(
+		hProcess,
+		uintptr(ProcessIoPriorityInfoClass),
+		uintptr(unsafe.Pointer(&ioPrio)),
+		unsafe.Sizeof(ioPrio),
+		uintptr(unsafe.Pointer(&retLen)),
+	)
+	if r1 != StatusSuccess {
+		return IoPriorityNormal, fmt.Errorf("NtQueryInformationProcess(ProcessIoPriority) NTSTATUS=0x%08X", uint32(r1))
+	}
+	return ioPrio, nil
+}
+
+// SetProcessIOPriority sets a process's Windows disk/file I/O scheduling priority hint
+// via NtSetInformationProcess(ProcessIoPriority). Requires PROCESS_SET_INFORMATION.
+func SetProcessIOPriority(hProcess uintptr, ioPrio uint32) error {
+	if hProcess == 0 {
+		return fmt.Errorf("invalid process handle")
+	}
+	r1, _, _ := procNtSetInformationProcess.Call(
+		hProcess,
+		uintptr(ProcessIoPriorityInfoClass),
+		uintptr(unsafe.Pointer(&ioPrio)),
+		unsafe.Sizeof(ioPrio),
+	)
+	if r1 != StatusSuccess {
+		return fmt.Errorf("NtSetInformationProcess(ProcessIoPriority=%d) NTSTATUS=0x%08X", ioPrio, uint32(r1))
+	}
+	return nil
+}
+
+// QueryTimerResolution returns the platform's (min, max, current) timer resolution in 100ns units
+// (note: Windows defines min as coarsest e.g. 156250 = 15.625ms and max as finest e.g. 5000 = 0.5ms).
+func QueryTimerResolution() (minRes, maxRes, curRes uint32, err error) {
+	r1, _, _ := procNtQueryTimerResolution.Call(
+		uintptr(unsafe.Pointer(&minRes)),
+		uintptr(unsafe.Pointer(&maxRes)),
+		uintptr(unsafe.Pointer(&curRes)),
+	)
+	if r1 != StatusSuccess {
+		return 0, 0, 0, fmt.Errorf("NtQueryTimerResolution NTSTATUS=0x%08X", uint32(r1))
+	}
+	return minRes, maxRes, curRes, nil
+}
+
+// SetTimerResolution requests (set=true) or releases (set=false) a high-precision system timer
+// resolution in 100ns units (e.g. 10000 = 1.0 ms) via ntdll!NtSetTimerResolution.
+func SetTimerResolution(desired100ns uint32, set bool) (actual100ns uint32, err error) {
+	var setFlag uintptr
+	if set {
+		setFlag = 1
+	}
+	r1, _, _ := procNtSetTimerResolution.Call(
+		uintptr(desired100ns),
+		setFlag,
+		uintptr(unsafe.Pointer(&actual100ns)),
+	)
+	if r1 != StatusSuccess {
+		return 0, fmt.Errorf("NtSetTimerResolution(%d, %v) NTSTATUS=0x%08X", desired100ns, set, uint32(r1))
+	}
+	return actual100ns, nil
+}
+
 func GetProcessPowerThrottling(hProcess uintptr) (ProcessPowerThrottlingState, error) {
 	state := ProcessPowerThrottlingState{Version: ProcessPowerThrottlingCurrentVersion}
 	r1, _, err := procGetProcessInformation.Call(
@@ -828,10 +912,25 @@ func EmptyProcessWorkingSet(hProcess uintptr) error {
 	return nil
 }
 
+// SoftTrimProcessWorkingSet immediately trims excess cold pages down to targetMaxBytes while
+// keeping the hottest working set resident, then restores the process's original working-set
+// quota so it is never permanently capped. Preserves any existing HARDWS_MAX_ENABLE cap.
 func SoftTrimProcessWorkingSet(hProcess uintptr, targetMaxBytes uintptr) error {
-	const minFloor = 1024 * 1024 // >= 20 pages floor per Win32 docs
-	if targetMaxBytes < minFloor*2 {
-		targetMaxBytes = minFloor * 2
+	const (
+		minFloor  = 1024 * 1024 // >= 20 pages floor per Win32 docs
+		minTarget = 4 * 1024 * 1024
+	)
+	if targetMaxBytes < minTarget {
+		targetMaxBytes = minTarget
+	}
+	if origMin, origMax, origFlags, qErr := GetProcessWorkingSetQuota(hProcess); qErr == nil {
+		if origFlags&QuotaLimitsHardWSMaxEnable != 0 {
+			return EmptyProcessWorkingSet(hProcess)
+		}
+		if err := HardCapProcessWorkingSet(hProcess, targetMaxBytes); err == nil {
+			_ = RestoreProcessWorkingSetQuota(hProcess, origMin, origMax, origFlags)
+			return nil
+		}
 	}
 	r1, _, err := procSetProcessWorkingSetSizeEx.Call(
 		hProcess,

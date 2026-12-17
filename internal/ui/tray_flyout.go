@@ -14,7 +14,11 @@ import (
 	"github.com/egoist/mygo/ui"
 )
 
-const flyoutWidth = 360
+const (
+	flyoutWidth           = 360
+	flyoutOpenGraceWindow = 280 * time.Millisecond
+	flyoutCloseBounceGap  = 180 * time.Millisecond
+)
 
 type topProcSummary struct {
 	Key         engine.ProcKey
@@ -26,25 +30,94 @@ type topProcSummary struct {
 	CanMutate   bool
 }
 
-// ToggleTrayFlyout opens or dismisses the Windows 11 Acrylic quick-control popover anchored to the tray icon.
+func shouldIgnoreFlyoutBlurDismiss(openedAt, now time.Time) bool {
+	return !openedAt.IsZero() && now.Sub(openedAt) < flyoutOpenGraceWindow
+}
+
+func shouldSwallowTrayReopenBounce(dismissedByBlur bool, hiddenAt, now time.Time) bool {
+	return dismissedByBlur && !hiddenAt.IsZero() && now.Sub(hiddenAt) < flyoutCloseBounceGap
+}
+
+func (s *Shell) desiredFlyoutVibrancy() mygo.Vibrancy {
+	if s.cfg.UIVibrancyMode == config.UIVibrancySolid {
+		return ""
+	}
+	return mygo.VibrancyPopover
+}
+
+func (s *Shell) desiredWindowVibrancy() mygo.Vibrancy {
+	if s.cfg.UIVibrancyMode == config.UIVibrancySolid {
+		return ""
+	}
+	return mygo.VibrancyWindow
+}
+
+// ToggleTrayFlyout opens or hides the reusable quick-control popover anchored to the tray icon.
+// Reusing a single persistent flyout avoids D3D11/DComp cold-start latency and eliminates
+// Windows 11 taskbar/overflow focus-bounce races that could close a newly created flyout before uncloak.
 func (s *Shell) ToggleTrayFlyout() {
 	s.mu.Lock()
 	existing := s.flyout
 	tray := s.tray
 	s.mu.Unlock()
 
-	if existing != nil {
-		existing.Close()
+	if existing != nil && existing.IsDestroyed() {
+		s.mu.Lock()
+		if s.flyout == existing {
+			s.flyout = nil
+		}
+		s.mu.Unlock()
+		s.flyoutVisible.Store(false)
+		existing = nil
+	}
+
+	if existing != nil && (s.flyoutVisible.Load() || existing.IsVisible()) {
+		s.hideTrayFlyout(false)
 		return
 	}
+
+	now := time.Now()
+	// When the tray icon lives in Windows 11's overflow drawer, Shell_NotifyIconGetRect can fail;
+	// clicking the icon while open fires WM_ACTIVATE(WA_INACTIVE) on mouse-down right before
+	// WM_LBUTTONUP arrives. Swallow that bounce so the click cleanly closes instead of reopening.
+	if shouldSwallowTrayReopenBounce(s.flyoutDismissedByBlur, s.flyoutHiddenAt, now) {
+		s.flyoutDismissedByBlur = false
+		return
+	}
+
 	if tray == nil {
 		s.OpenOrFocusConsole()
 		return
 	}
 
+	wantVibrancy := s.desiredFlyoutVibrancy()
+	if existing != nil && s.flyoutVibrancy != wantVibrancy {
+		s.destroyTrayFlyout()
+		existing = nil
+	}
+
+	// Give the Go runtime headroom before laying out and presenting the flyout.
+	s.boostMemoryLimitForUI()
+	winapi.PrepareForegroundForTray()
+
 	s.flyoutErrMsg = ""
 	s.pendingFlyoutToast = ""
+	s.flyoutCleanMenuOpen = false
+	s.flyoutPolicyMenuOpen = false
+	s.flyoutPauseMenuOpen = false
 	s.refreshFlyoutDataAsync()
+
+	if existing != nil {
+		s.flyoutOpenedAt = time.Now()
+		s.flyoutDismissedByBlur = false
+		s.flyoutVisible.Store(true)
+		existing.SetAnchor(mygo.Rectangle{}) // re-query live tray icon rect & DPI
+		existing.Invalidate()
+		existing.Show()
+		existing.Focus()
+		s.syncMemoryLimit()
+		return
+	}
 
 	fly := mygo.NewFlyout(mygo.FlyoutOptions{
 		Tray:       tray,
@@ -56,14 +129,30 @@ func (s *Shell) ToggleTrayFlyout() {
 		MaxWidth:   flyoutWidth,
 		FitContent: true,
 		Focusable:  true,
+		Hidden:     true,
 		Shadow:     true,
-		Vibrancy:   mygo.VibrancyPopover,
+		Vibrancy:   wantVibrancy,
 		Content:    ui.View(s.renderTrayFlyout),
 	})
 
 	s.mu.Lock()
 	s.flyout = fly
+	s.flyoutVibrancy = wantVibrancy
 	s.mu.Unlock()
+
+	fly.OnClose(func(e *mygo.CloseEvent) {
+		if s.explicitQuit.Load() || s.flyoutDestroying {
+			return
+		}
+		e.PreventDefault()
+		// Guard against spurious Windows 11 taskbar/overflow WA_INACTIVE bounces during initial show.
+		if s.flyoutVisible.Load() && shouldIgnoreFlyoutBlurDismiss(s.flyoutOpenedAt, time.Now()) {
+			fly.Show()
+			fly.Focus()
+			return
+		}
+		s.hideTrayFlyout(true)
+	})
 
 	fly.OnClosed(func() {
 		s.mu.Lock()
@@ -71,17 +160,52 @@ func (s *Shell) ToggleTrayFlyout() {
 			s.flyout = nil
 		}
 		s.mu.Unlock()
+		s.flyoutVisible.Store(false)
 		s.flyoutErrMsg = ""
 		s.pendingFlyoutToast = ""
+		s.syncMemoryLimit()
 	})
+
+	s.flyoutOpenedAt = time.Now()
+	s.flyoutDismissedByBlur = false
+	s.flyoutVisible.Store(true)
+	fly.Show()
+	fly.Focus()
+	s.syncMemoryLimit()
 }
 
-func (s *Shell) closeTrayFlyout() {
+func (s *Shell) hideTrayFlyout(byBlur bool) {
 	s.mu.Lock()
 	f := s.flyout
 	s.mu.Unlock()
-	if f != nil {
-		f.Close()
+	s.flyoutVisible.Store(false)
+	s.flyoutHiddenAt = time.Now()
+	s.flyoutDismissedByBlur = byBlur
+	s.flyoutErrMsg = ""
+	s.pendingFlyoutToast = ""
+	s.flyoutCleanMenuOpen = false
+	s.flyoutPolicyMenuOpen = false
+	s.flyoutPauseMenuOpen = false
+	if f != nil && !f.IsDestroyed() {
+		f.Hide()
+	}
+	s.syncMemoryLimit()
+}
+
+func (s *Shell) closeTrayFlyout() {
+	s.hideTrayFlyout(false)
+}
+
+func (s *Shell) destroyTrayFlyout() {
+	s.mu.Lock()
+	f := s.flyout
+	s.flyout = nil
+	s.mu.Unlock()
+	s.flyoutVisible.Store(false)
+	if f != nil && !f.IsDestroyed() {
+		s.flyoutDestroying = true
+		f.Destroy()
+		s.flyoutDestroying = false
 	}
 }
 
@@ -119,10 +243,13 @@ func (s *Shell) quitFromFlyout() {
 }
 
 func (s *Shell) invalidateFlyout() {
+	if !s.flyoutVisible.Load() {
+		return
+	}
 	s.mu.Lock()
 	f := s.flyout
 	s.mu.Unlock()
-	if f != nil {
+	if f != nil && !f.IsDestroyed() {
 		f.Invalidate()
 	}
 }
@@ -171,14 +298,7 @@ func (s *Shell) applyFlyoutSnapshot(snap *engine.SystemSnapshot) {
 }
 
 func (s *Shell) commitQuickConfigChange() {
-	s.cfg.Normalize()
-	if s.saveConfigOrToast() && s.hasFlyout() {
-		s.flyoutErrMsg = ""
-	}
-	s.gov.ApplyPolicy(s.cfg)
-	s.updateTrayAppearance(true)
-	s.invalidateWindow()
-	s.invalidateFlyout()
+	s.commitConfig(0, true, nil)
 }
 
 func (s *Shell) buildQuickPolicyMenu(m *ui.Menu) {
@@ -192,6 +312,10 @@ func (s *Shell) buildQuickPolicyMenu(m *ui.Menu) {
 		s.commitQuickConfigChange()
 	}
 	m.Separator()
+	if m.Item("动态抗卡顿守护 (ProBalance)").Checked(s.cfg.EnableProBalance).Chosen() {
+		s.cfg.EnableProBalance = !s.cfg.EnableProBalance
+		s.commitQuickConfigChange()
+	}
 	if m.Item("插电时启用后台节能").Checked(s.cfg.ACBackgroundEco).Chosen() {
 		s.cfg.ACBackgroundEco = !s.cfg.ACBackgroundEco
 		s.commitQuickConfigChange()
@@ -296,12 +420,11 @@ func (s *Shell) renderTrayFlyout(c *ui.Context) {
 
 	if s.powerSnap.DisplayState != winapi.DisplayStateOff {
 		elapsed := time.Since(s.lastUIRefresh)
-		if elapsed >= 1500*time.Millisecond {
+		if elapsed >= 2000*time.Millisecond {
 			s.refreshFlyoutDataAsync()
-			s.updateTrayAppearance(false)
-			c.After(1500 * time.Millisecond)
+			c.After(2000 * time.Millisecond)
 		} else {
-			c.After(1500*time.Millisecond - elapsed)
+			c.After(2000*time.Millisecond - elapsed)
 		}
 	}
 
@@ -397,11 +520,7 @@ func (s *Shell) renderTrayFlyout(c *ui.Context) {
 			prevMode := s.overlayMode
 			ui.Segmented(c, &s.overlayMode, "能效", "平衡", "性能")
 			if s.overlayMode != prevMode {
-				if err := s.gov.SetOverlayMode(s.overlayMode); err != nil {
-					s.overlayMode = prevMode
-				} else {
-					s.invalidateWindow()
-				}
+				s.setOverlayModeAsync(s.overlayMode, prevMode, true)
 			}
 		})
 
@@ -442,27 +561,31 @@ func (s *Shell) renderTrayFlyout(c *ui.Context) {
 			})
 		}
 
-		// Top-3 RAM Consumers Quick Preview with Clean Inline Actions
-		if len(s.flyoutTopProcs) > 0 {
-			ui.Column(c).Padding(10, 12).Gap(5).Radius(10).Background(cardBg(t)).Border(1, t.Border).Children(func() {
-				ui.Row(c).AlignItems(ui.Center).Gap(8).Children(func() {
-					ui.Text(c, "内存占用前三").FontSize(11.5).FontWeight(600).TextColor(t.TextMuted)
-					ui.Spacer(c)
-					manageBtn := ui.ButtonBase(c).Padding(2, 6).Radius(5)
-					if manageBtn.Hovered() {
-						manageBtn.Background(t.SurfaceHover)
-					}
-					manageBtn.Children(func() {
-						ui.Text(c, "全部进程").FontSize(11.5).TextColor(t.Accent)
-					})
-					if manageBtn.Clicked() {
-						s.openMainWindowFromFlyout(1)
-					}
+		// Top-3 RAM Consumers Quick Preview (fixed slot height avoids FitContent double-resize hitch)
+		ui.Column(c).Padding(10, 12).Gap(5).Radius(10).Background(cardBg(t)).Border(1, t.Border).Children(func() {
+			ui.Row(c).AlignItems(ui.Center).Gap(8).Children(func() {
+				ui.Text(c, "内存占用前三").FontSize(11.5).FontWeight(600).TextColor(t.TextMuted)
+				ui.Spacer(c)
+				manageBtn := ui.ButtonBase(c).Padding(2, 6).Radius(5)
+				if manageBtn.Hovered() {
+					manageBtn.Background(t.SurfaceHover)
+				}
+				manageBtn.Children(func() {
+					ui.Text(c, "全部进程").FontSize(11.5).TextColor(t.Accent)
 				})
+				if manageBtn.Clicked() {
+					s.openMainWindowFromFlyout(1)
+				}
+			})
 
+			if len(s.flyoutTopProcs) == 0 {
+				ui.Row(c).Height(66).AlignItems(ui.Center).Justify(ui.Center).Children(func() {
+					ui.Text(c, "正在读取进程内存占用...").FontSize(11.5).TextColor(t.TextMuted)
+				})
+			} else {
 				for _, item := range s.flyoutTopProcs {
 					p := item
-					ui.Row(c).AlignItems(ui.Center).Gap(6).Children(func() {
+					ui.Row(c).Height(22).AlignItems(ui.Center).Gap(6).Children(func() {
 						if p.InBlacklist {
 							ui.Icon(c, icoBan).Size(12, 12).TextColor(t.Warning)
 						} else if p.IsDyed {
@@ -480,36 +603,18 @@ func (s *Shell) renderTrayFlyout(c *ui.Context) {
 							}
 							if p.IsDyed {
 								if iconLabelButton(c, icoRotateCcw, "", false).Padding(2, 5).Tooltip("恢复默认优先级").Clicked() {
-									if !s.ledger.RestoreProcess(p.Key) {
-										msg := fmt.Sprintf("无法恢复 %s（权限不足或已退出）", p.Name)
-										s.flyoutErrMsg = msg
-										c.Toast(msg)
-									} else {
-										s.flyoutErrMsg = ""
-									}
-									s.refreshFlyoutDataAsync()
-									s.invalidateFlyout()
-									s.invalidateWindow()
+									s.mutateProcessDyeAsync(p.Key, p.Name, false, true)
 								}
 							} else {
 								if iconLabelButton(c, icoLeaf, "", false).Padding(2, 5).Tooltip("设为后台节能").Clicked() {
-									if !s.ledger.ApplyBackgroundDye(p.Key) {
-										msg := fmt.Sprintf("无法设置 %s（权限不足或已退出）", p.Name)
-										s.flyoutErrMsg = msg
-										c.Toast(msg)
-									} else {
-										s.flyoutErrMsg = ""
-									}
-									s.refreshFlyoutDataAsync()
-									s.invalidateFlyout()
-									s.invalidateWindow()
+									s.mutateProcessDyeAsync(p.Key, p.Name, true, true)
 								}
 							}
 						}
 					})
 				}
-			})
-		}
+			}
+		})
 
 		// Bottom Controls: Strictly upward-anchored PopoverMenus (NEVER cover bottom buttons)
 		ui.Row(c).AlignItems(ui.Center).Gap(6).Children(func() {

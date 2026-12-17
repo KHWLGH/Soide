@@ -95,13 +95,43 @@ func (r *ReapReport) DisplayLabel() string {
 }
 
 type trimCandidate struct {
-	entry    *ProcEntry
-	softOnly bool
+	entry     *ProcEntry
+	softOnly  bool
+	softRatio int
+	noDye     bool
 }
 
 type reboundRecord struct {
-	preWS     int64
-	preFaults uint32
+	preWS         int64
+	preFaults     uint32
+	preHardFaults uint32
+}
+
+// PostCleanUpdate reports additional memory reclaimed during Stage 2 async post-clean
+// (ModifiedList flush + follow-up StandbyLow + RegistryCache + Page Combine).
+type PostCleanUpdate struct {
+	ModifiedFlushed  bool
+	RegistryFlushed  bool
+	CombinedMB       float64
+	MemLoadAfter     uint32
+	UsedAfterMB      float64
+	FreedUsedMB      float64
+	FreeAfterMB      float64
+	FreedFreeZeroMB  float64
+	AvailAfterMB     float64
+	NetFreedAvailMB  float64
+	StandbyAfterMB   float64
+	StandbyP0AfterMB float64
+}
+
+type asyncPostCleanSpec struct {
+	doModified    bool
+	doStandbyLow  bool
+	doRegistry    bool
+	doCombine     bool
+	usedBeforeMB  float64
+	freeBeforeMB  float64
+	availBeforeMB float64
 }
 
 type backoffState struct {
@@ -118,6 +148,7 @@ const (
 
 type reaperWinAPIOps struct {
 	openVerified      func(pid uint32, createTime int64) (uintptr, error)
+	openQuota         func(pid uint32, createTime int64) (uintptr, error)
 	closeHandle       func(h uintptr)
 	emptyWS           func(h uintptr) error
 	softTrimWS        func(h uintptr, targetMaxBytes uintptr) error
@@ -142,6 +173,8 @@ type Reaper struct {
 	ecoCPUCeilingPct  float64
 	areas             config.CleanAreas
 	onCombineDone     func(combinedMB float64)
+	onPostCleanDone   func(upd PostCleanUpdate)
+	recentlyUnfocused func(key ProcKey, window time.Duration) bool
 
 	reboundMu     sync.Mutex
 	backoff       map[ProcKey]backoffState
@@ -175,6 +208,7 @@ func (r *Reaper) ops() reaperWinAPIOps {
 	}
 	return reaperWinAPIOps{
 		openVerified:      winapi.OpenVerifiedProcess,
+		openQuota:         winapi.OpenVerifiedQuotaProcess,
 		closeHandle:       winapi.CloseHandle,
 		emptyWS:           winapi.EmptyProcessWorkingSet,
 		softTrimWS:        winapi.SoftTrimProcessWorkingSet,
@@ -238,6 +272,18 @@ func (r *Reaper) SetCleanAreas(areas config.CleanAreas) {
 func (r *Reaper) SetOnAsyncCombineDone(fn func(combinedMB float64)) {
 	r.cfgMu.Lock()
 	r.onCombineDone = fn
+	r.cfgMu.Unlock()
+}
+
+func (r *Reaper) SetOnPostCleanDone(fn func(upd PostCleanUpdate)) {
+	r.cfgMu.Lock()
+	r.onPostCleanDone = fn
+	r.cfgMu.Unlock()
+}
+
+func (r *Reaper) SetRecentlyUnfocusedLookup(fn func(key ProcKey, window time.Duration) bool) {
+	r.cfgMu.Lock()
+	r.recentlyUnfocused = fn
 	r.cfgMu.Unlock()
 }
 
@@ -321,6 +367,7 @@ func (r *Reaper) ReapAreas(trigger ReapTrigger, onBattery bool, overrideAreas *c
 	acEco := r.acBackgroundEco
 	ecoCPUCeiling := r.ecoCPUCeilingPct
 	areas := r.areas
+	recentFn := r.recentlyUnfocused
 	r.cfgMu.RUnlock()
 	allowBackgroundDye := onBattery || acEco
 
@@ -356,14 +403,21 @@ func (r *Reaper) ReapAreas(trigger ReapTrigger, onBattery bool, overrideAreas *c
 
 		candidates := make([]trimCandidate, 0, 128)
 		for _, p := range snap.Procs {
+			noDye := false
 			if p.ExemptReason != ExemptNone {
-				report.ExemptCount++
-				continue
+				if p.ExemptReason == ExemptSelfOrSystem && p.SafeSession0Trim {
+					// Non-critical Session 0 service: allow safe WS-only trim, never EcoQoS dye.
+					noDye = true
+				} else {
+					report.ExemptCount++
+					continue
+				}
 			}
 			if p.PrivateWSBytes < minPrivateWSForStripBytes {
 				continue
 			}
-			if !isDeep && !isSingle && r.inCooldown(p.Key, now) {
+			// Rebound cooldown only gates automatic background cleans; explicit manual cleans always proceed.
+			if isAuto && r.inCooldown(p.Key, now) {
 				report.CooldownSkippedCount++
 				continue
 			}
@@ -373,7 +427,26 @@ func (r *Reaper) ReapAreas(trigger ReapTrigger, onBattery bool, overrideAreas *c
 				continue
 			}
 			softOnly := !isDeep && !isSingle && !p.IsBlacklisted && snap.HasCPUSample && p.CPUPercent >= 1.5
-			candidates = append(candidates, trimCandidate{entry: p, softOnly: softOnly})
+			softRatio := 50
+			// Cold-hot stratification: protect recently-unfocused hot Alt-Tab apps from full page-fault storms.
+			if recentFn != nil && !isDeep && !isSingle && !p.IsBlacklisted && !noDye {
+				if isAuto {
+					if recentFn(p.Key, 30*time.Second) {
+						report.ExemptCount++
+						continue
+					}
+					if recentFn(p.Key, 90*time.Second) {
+						softOnly = true
+						softRatio = 50
+					}
+				} else if trigger == TriggerManual {
+					if recentFn(p.Key, 15*time.Second) {
+						softOnly = true
+						softRatio = 40
+					}
+				}
+			}
+			candidates = append(candidates, trimCandidate{entry: p, softOnly: softOnly, softRatio: softRatio, noDye: noDye})
 		}
 
 		// Sort largest hogs first so big wins land immediately.
@@ -411,7 +484,12 @@ func (r *Reaper) ReapAreas(trigger ReapTrigger, onBattery bool, overrideAreas *c
 							continue
 						}
 
+						quotaOnly := false
 						h, errOpen := ops.openVerified(cand.entry.Key.PID, cand.entry.Key.CreateTime)
+						if (errOpen != nil || h == 0) && ops.openQuota != nil {
+							h, errOpen = ops.openQuota(cand.entry.Key.PID, cand.entry.Key.CreateTime)
+							quotaOnly = true
+						}
 						if errOpen != nil || h == 0 {
 							continue
 						}
@@ -421,8 +499,8 @@ func (r *Reaper) ReapAreas(trigger ReapTrigger, onBattery bool, overrideAreas *c
 							continue
 						}
 
-						shouldDye := cand.entry.IsBlacklisted ||
-							(allowBackgroundDye && (ecoCPUCeiling <= 0 || !snap.HasCPUSample || cand.entry.CPUPercent < ecoCPUCeiling))
+						shouldDye := !quotaOnly && !cand.noDye && (cand.entry.IsBlacklisted ||
+							(allowBackgroundDye && (ecoCPUCeiling <= 0 || !snap.HasCPUSample || cand.entry.CPUPercent < ecoCPUCeiling)))
 						dyedHere := false
 						if shouldDye && !r.ledger.IsDyed(cand.entry.Key) {
 							dyedHere = r.ledger.ApplyBackgroundDyeWithHandle(cand.entry.Key, h)
@@ -445,13 +523,16 @@ func (r *Reaper) ReapAreas(trigger ReapTrigger, onBattery bool, overrideAreas *c
 							if cand.softOnly {
 								if capMB > 0 {
 									// Never call SoftTrimProcessWorkingSet on ExtGuard-capped processes:
-									// SoftWorkingSetFlags clears QUOTA_LIMITS_HARDWS_MAX_ENABLE, whereas
 									// EmptyProcessWorkingSet trims pages without altering quota flags.
 									if ops.emptyWS(h) == nil {
 										softCnt.Add(1)
 									}
 								} else {
-									target := cand.entry.WorkingSet * 50 / 100
+									ratio := cand.softRatio
+									if ratio <= 0 || ratio > 90 {
+										ratio = 50
+									}
+									target := cand.entry.WorkingSet * uintptr(ratio) / 100
 									if ops.softTrimWS(h, target) == nil {
 										softCnt.Add(1)
 									}
@@ -480,8 +561,9 @@ func (r *Reaper) ReapAreas(trigger ReapTrigger, onBattery bool, overrideAreas *c
 						continue
 					}
 					reboundWatch[c.entry.Key] = reboundRecord{
-						preWS:     c.entry.PrivateWSBytes,
-						preFaults: c.entry.PageFaults,
+						preWS:         c.entry.PrivateWSBytes,
+						preFaults:     c.entry.PageFaults,
+						preHardFaults: c.entry.HardFaults,
 					}
 				}
 			}
@@ -544,9 +626,27 @@ func (r *Reaper) ReapAreas(trigger ReapTrigger, onBattery bool, overrideAreas *c
 
 	r.populateAfterMetrics(report, tStart)
 
-	// On Standard/Auto AC runs, execute slower Registry + Page Combine asynchronously AFTER reporting fast-path results
-	if !isDeep && !isSingle && !onBattery && (areas.CombinePages || areas.RegistryCache) {
-		r.launchAsyncPostClean(areas.RegistryCache, areas.CombinePages)
+	// Stage 2 async post-clean:
+	//   - On manual Quick Clean (even on battery), flush Modified Page List asynchronously +
+	//     follow-up StandbyLow + RegistryCache + CombinePages so Stage 1 stays <120ms while
+	//     dirty evicted pages still genuinely drop In-Use RAM shortly after.
+	//   - On AC auto-clean, execute RegistryCache + CombinePages (and ModifiedList if enabled) asynchronously.
+	if !isDeep && !isSingle {
+		doMod := !report.ModifiedFlushed && (trigger == TriggerManual || (!onBattery && areas.ModifiedList))
+		doFollowStandbyLow := doMod && !areas.StandbyAll && areas.StandbyLow
+		doReg := areas.RegistryCache && (trigger == TriggerManual || !onBattery)
+		doComb := areas.CombinePages && (trigger == TriggerManual || !onBattery)
+		if doMod || doReg || doComb {
+			r.launchAsyncPostClean(asyncPostCleanSpec{
+				doModified:    doMod,
+				doStandbyLow:  doFollowStandbyLow,
+				doRegistry:    doReg,
+				doCombine:     doComb,
+				usedBeforeMB:  report.UsedBeforeMB,
+				freeBeforeMB:  report.FreeBeforeMB,
+				availBeforeMB: report.AvailBeforeMB,
+			})
+		}
 	}
 
 	if len(reboundWatch) > 0 {
@@ -580,7 +680,7 @@ func (r *Reaper) isCandidateForeground(ops reaperWinAPIOps, snap *SystemSnapshot
 	return false
 }
 
-func (r *Reaper) launchAsyncPostClean(doRegistry, doCombine bool) {
+func (r *Reaper) launchAsyncPostClean(spec asyncPostCleanSpec) {
 	r.timerMu.Lock()
 	isClosed := r.closed
 	r.timerMu.Unlock()
@@ -617,20 +717,53 @@ func (r *Reaper) launchAsyncPostClean(doRegistry, doCombine bool) {
 			return
 		}
 
-		if doRegistry {
-			_ = ops.flushRegCache()
+		var upd PostCleanUpdate
+		if spec.doModified {
+			if ops.execMemList(winapi.MemoryFlushModifiedList) == nil {
+				upd.ModifiedFlushed = true
+			}
+			if spec.doStandbyLow {
+				_ = ops.execMemList(winapi.MemoryPurgeLowPriorityStandbyList)
+			}
 		}
-		if doCombine {
+		if spec.doRegistry {
+			if ops.flushRegCache() == nil {
+				upd.RegistryFlushed = true
+			}
+		}
+		if spec.doCombine {
 			pagesCombined, errComb := ops.combinePages()
 			if errComb == nil && pagesCombined > 0 {
-				mb := float64(pagesCombined) * pageSizeBytes / (1024 * 1024)
-				r.cfgMu.RLock()
-				cb := r.onCombineDone
-				r.cfgMu.RUnlock()
-				if cb != nil {
-					cb(mb)
-				}
+				upd.CombinedMB = float64(pagesCombined) * pageSizeBytes / (1024 * 1024)
 			}
+		}
+
+		memAfter, errM := ops.queryGlobalMem()
+		listAfter, _ := ops.queryMemList()
+		if errM == nil && memAfter.TotalPhys > 0 {
+			usedAfter := float64(0)
+			if memAfter.TotalPhys >= memAfter.AvailPhys {
+				usedAfter = float64(memAfter.TotalPhys-memAfter.AvailPhys) / (1024 * 1024)
+			}
+			upd.MemLoadAfter = memAfter.MemoryLoad
+			upd.UsedAfterMB = usedAfter
+			upd.FreedUsedMB = spec.usedBeforeMB - usedAfter
+			upd.FreeAfterMB = float64(listAfter.FreePageCount+listAfter.ZeroPageCount) * pageSizeBytes / (1024 * 1024)
+			upd.FreedFreeZeroMB = upd.FreeAfterMB - spec.freeBeforeMB
+			upd.AvailAfterMB = float64(memAfter.AvailPhys) / (1024 * 1024)
+			upd.NetFreedAvailMB = upd.AvailAfterMB - spec.availBeforeMB
+			upd.StandbyAfterMB = totalStandbyMB(listAfter)
+			upd.StandbyP0AfterMB = float64(listAfter.PageCountByPriority[0]) * pageSizeBytes / (1024 * 1024)
+		}
+
+		r.cfgMu.RLock()
+		postCB := r.onPostCleanDone
+		combCB := r.onCombineDone
+		r.cfgMu.RUnlock()
+		if postCB != nil {
+			postCB(upd)
+		} else if combCB != nil && upd.CombinedMB > 0 {
+			combCB(upd.CombinedMB)
 		}
 	}()
 }
@@ -726,11 +859,19 @@ func (r *Reaper) evaluateRebound(watched map[ProcKey]reboundRecord) {
 			continue
 		}
 		reboundRatio := float64(p.PrivateWSBytes) / float64(rec.preWS)
-		var faultJump uint32
-		if p.PageFaults >= rec.preFaults {
-			faultJump = p.PageFaults - rec.preFaults
+		var hardJump uint32
+		if p.HardFaults >= rec.preHardFaults {
+			hardJump = p.HardFaults - rec.preHardFaults
 		}
-		if reboundRatio >= 0.60 && faultJump >= 2000 {
+		var softJump uint32
+		if p.PageFaults >= rec.preFaults {
+			softJump = p.PageFaults - rec.preFaults
+		}
+		// Trigger auto-clean cooldown on genuine disk/pagefile hard-fault storms (>= 256 hard faults = >= 1 MB),
+		// avoiding false bans caused by harmless soft faults on browsers/IDEs.
+		tripped := (reboundRatio >= 0.65 && hardJump >= 256) ||
+			(p.HardFaults == 0 && rec.preHardFaults == 0 && reboundRatio >= 0.80 && softJump >= 25000)
+		if tripped {
 			st := r.backoff[key]
 			st.strikes++
 			cooldown := 15 * time.Minute

@@ -48,6 +48,7 @@ type ActivityLog struct {
 	entries []ActivityEntry
 	cap     int
 	nextID  uint64
+	version uint64
 }
 
 func NewActivityLog(capacity int) *ActivityLog {
@@ -66,6 +67,7 @@ func (a *ActivityLog) Add(kind ActivityKind, title, detail string) {
 	}
 	a.mu.Lock()
 	a.nextID++
+	a.version++
 	entry := ActivityEntry{
 		ID:     a.nextID,
 		Time:   time.Now(),
@@ -107,11 +109,23 @@ func (a *ActivityLog) Count() int {
 	return n
 }
 
+// Version returns a monotonically increasing mutation counter for UI cache invalidation.
+func (a *ActivityLog) Version() uint64 {
+	if a == nil {
+		return 0
+	}
+	a.mu.RLock()
+	v := a.version
+	a.mu.RUnlock()
+	return v
+}
+
 func (a *ActivityLog) Clear() {
 	if a == nil {
 		return
 	}
 	a.mu.Lock()
 	a.entries = a.entries[:0]
+	a.version++
 	a.mu.Unlock()
 }

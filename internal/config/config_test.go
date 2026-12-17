@@ -444,3 +444,40 @@ func TestConfigDeterministicCapsAndAddWhitelistPreservesLegacy(t *testing.T) {
 		t.Fatalf("EnabledWhitelistPatterns = %v, want %v", got, want)
 	}
 }
+
+func TestConfigSmoothnessAndVibrancyDefaultsNormalize(t *testing.T) {
+	def := Default()
+	if !def.EnableProBalance || def.EnableGameTimerBoost || def.UIVibrancyMode != UIVibrancyAuto {
+		t.Fatalf("unexpected defaults: ProBalance=%v GameTimer=%v Vibrancy=%q",
+			def.EnableProBalance, def.EnableGameTimerBoost, def.UIVibrancyMode)
+	}
+
+	// Legacy JSON omitting new keys must receive safe defaults (ProBalance=true, Vibrancy=auto).
+	p := filepath.Join(t.TempDir(), "legacy.json")
+	if err := os.WriteFile(p, []byte(`{"ac_background_eco": false}`), 0644); err != nil {
+		t.Fatalf("WriteFile failed: %v", err)
+	}
+	loaded := Load(p)
+	if !loaded.EnableProBalance || loaded.EnableGameTimerBoost || loaded.UIVibrancyMode != UIVibrancyAuto {
+		t.Fatalf("legacy load mismatch: ProBalance=%v GameTimer=%v Vibrancy=%q",
+			loaded.EnableProBalance, loaded.EnableGameTimerBoost, loaded.UIVibrancyMode)
+	}
+
+	loaded.UIVibrancyMode = "invalid_backdrop"
+	loaded.Normalize()
+	if loaded.UIVibrancyMode != UIVibrancyAuto {
+		t.Fatalf("invalid vibrancy mode normalized to %q, want %q", loaded.UIVibrancyMode, UIVibrancyAuto)
+	}
+
+	loaded.UIVibrancyMode = UIVibrancySolid
+	loaded.EnableProBalance = false
+	loaded.EnableGameTimerBoost = true
+	if err := loaded.Save(p); err != nil {
+		t.Fatalf("Save failed: %v", err)
+	}
+	reloaded := Load(p)
+	if reloaded.UIVibrancyMode != UIVibrancySolid || reloaded.EnableProBalance || !reloaded.EnableGameTimerBoost {
+		t.Fatalf("roundtrip mismatch: Vibrancy=%q ProBalance=%v GameTimer=%v",
+			reloaded.UIVibrancyMode, reloaded.EnableProBalance, reloaded.EnableGameTimerBoost)
+	}
+}

@@ -26,9 +26,6 @@ func main() {
 }
 
 func run() (exitCode int) {
-	// Keep Go runtime heap tight so tray-only mode stays compact.
-	debug.SetMemoryLimit(24 << 20)
-
 	opts, flagOut, flagCode, flagErr := config.ParseCLIFlags(os.Args[1:])
 	if flagErr != nil {
 		return config.WriteFlagResult(flagOut, flagCode, winapi.AttachParentConsole, func() io.Writer { return os.Stderr })
@@ -40,6 +37,15 @@ func run() (exitCode int) {
 			winapi.AttachParentConsole,
 			func() io.Writer { return os.Stdout },
 		)
+	}
+
+	// Dynamic Go memory limit: keep compact (32 MiB) for headless/minimized tray mode,
+	// and give GUI startup comfortable headroom (64 MiB; raised to 128 MiB while windows are open)
+	// to eliminate GC assist stutter during text shaping and D3D11 frame rendering.
+	if opts.Headless || opts.Minimized || opts.Once {
+		debug.SetMemoryLimit(32 << 20)
+	} else {
+		debug.SetMemoryLimit(64 << 20)
 	}
 
 	config.InitConsoleForMode(opts, winapi.AttachParentConsole, winapi.EnsureConsole)

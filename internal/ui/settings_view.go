@@ -78,8 +78,10 @@ func parseCustomIntervalMinutes(raw string) (int, bool) {
 func (s *Shell) renderSettingsTab(c *ui.Context) {
 	t := c.Theme()
 	dirty := false
+	dirtyDebounced := false
 	resetDefaults := false
 	trayVisualDirty := false
+	vibrancyChanged := false
 
 	ui.Scroll(c).Grow(1).MinHeight(0).Children(func() {
 		ui.Column(c).FillWidth().Padding(0, 6, 12, 0).Gap(16).Children(func() {
@@ -96,6 +98,26 @@ func (s *Shell) renderSettingsTab(c *ui.Context) {
 				settingRow(c, "启动时最小化到托盘", "", "", func() {
 					if ui.Switch(c, &s.cfg.StartMinimized).Label("启动时最小化到托盘").Changed() {
 						dirty = true
+					}
+				})
+
+				ui.Divider(c)
+
+				vibIdx := 0
+				if s.cfg.UIVibrancyMode == config.UIVibrancySolid {
+					vibIdx = 1
+				}
+				settingRow(c, "界面透明材质", "关闭系统模糊可显著提升核显与高刷屏上的滚动流畅度", "", func() {
+					prev := vibIdx
+					ui.Segmented(c, &vibIdx, "系统模糊", "高性能纯色")
+					if vibIdx != prev {
+						if vibIdx == 1 {
+							s.cfg.UIVibrancyMode = config.UIVibrancySolid
+						} else {
+							s.cfg.UIVibrancyMode = config.UIVibrancyAuto
+						}
+						dirty = true
+						vibrancyChanged = true
 					}
 				})
 
@@ -147,7 +169,7 @@ func (s *Shell) renderSettingsTab(c *ui.Context) {
 				traySec := float64(s.cfg.TrayRefreshSeconds)
 				settingSliderRow(c, "托盘读数刷新频率", "同时控制高内存阈值响应速度（息屏自动冻结）", fmt.Sprintf("%d 秒", s.cfg.TrayRefreshSeconds), &traySec, 1, 30, 1, func() {
 					s.cfg.TrayRefreshSeconds = int(traySec)
-					dirty = true
+					dirtyDebounced = true
 				})
 
 				ui.Divider(c)
@@ -158,7 +180,7 @@ func (s *Shell) renderSettingsTab(c *ui.Context) {
 					if s.cfg.TrayDangerPct < s.cfg.TrayWarnPct+5 {
 						s.cfg.TrayDangerPct = min(98, s.cfg.TrayWarnPct+5)
 					}
-					dirty = true
+					dirtyDebounced = true
 					trayVisualDirty = true
 				})
 
@@ -170,7 +192,7 @@ func (s *Shell) renderSettingsTab(c *ui.Context) {
 					if s.cfg.TrayWarnPct > s.cfg.TrayDangerPct-5 {
 						s.cfg.TrayWarnPct = max(50, s.cfg.TrayDangerPct-5)
 					}
-					dirty = true
+					dirtyDebounced = true
 					trayVisualDirty = true
 				})
 
@@ -198,6 +220,17 @@ func (s *Shell) renderSettingsTab(c *ui.Context) {
 			settingSection(c, icoBattery, "电源与节能", func() {
 				settingRow(c, "快捷节能方案", "一键切换常用后台调度策略，下方各项仍可自由微调", "", func() {
 					ui.Row(c).AlignItems(ui.Center).Gap(6).Children(func() {
+						if iconLabelButton(c, icoZap, "流畅优先", false).Padding(4, 9).
+							Tooltip("开启 ProBalance 动态抗卡顿 + 缓存自动防卡顿 + 全屏高精度定时器，专注前台跟手流畅").Clicked() {
+							s.cfg.EnableProBalance = true
+							s.cfg.EnableISLCGuard = true
+							s.cfg.EnableGameTimerBoost = true
+							s.cfg.EcoPriorityClass = config.EcoPriorityBelowNormal
+							s.cfg.EcoCPUCeilingPct = 0
+							s.cfg.HouseKeepingIntervalSec = 30
+							dirty = true
+							c.Toast("已应用「流畅优先」方案")
+						}
 						if iconLabelButton(c, icoSparkles, "强力省电", false).Padding(4, 9).
 							Tooltip("低优先级 + 效率模式，不限 CPU 门槛，每 20 秒自动巡检").Clicked() {
 							s.cfg.EcoPriorityClass = config.EcoPriorityIdle
@@ -228,6 +261,22 @@ func (s *Shell) renderSettingsTab(c *ui.Context) {
 
 				ui.Divider(c)
 
+				settingRow(c, "动态抗卡顿守护 (ProBalance)", "系统 CPU 繁忙时瞬间压制高负载后台进程的 CPU 与磁盘 I/O，负载回落自动恢复", "", func() {
+					if ui.Switch(c, &s.cfg.EnableProBalance).Label("动态抗卡顿守护").Changed() {
+						dirty = true
+					}
+				})
+
+				ui.Divider(c)
+
+				settingRow(c, "全屏游戏高精度定时器", "插电且全屏游戏/视频时自动启用 1ms 系统时钟，退出或拔电自动恢复", "", func() {
+					if ui.Switch(c, &s.cfg.EnableGameTimerBoost).Label("全屏游戏高精度定时器").Changed() {
+						dirty = true
+					}
+				})
+
+				ui.Divider(c)
+
 				prioIdx := 0
 				if s.cfg.EcoPriorityClass == config.EcoPriorityIdle {
 					prioIdx = 1
@@ -254,7 +303,7 @@ func (s *Shell) renderSettingsTab(c *ui.Context) {
 				}
 				settingSliderRow(c, "后台高 CPU 保护门槛", "设为「不限」时所有非白名单后台进程均参与节能；设值可保护后台编译与渲染", cpuCeilLabel, &cpuCeil, 0, 50, 1, func() {
 					s.cfg.EcoCPUCeilingPct = cpuCeil
-					dirty = true
+					dirtyDebounced = true
 				})
 
 				ui.Divider(c)
@@ -266,7 +315,7 @@ func (s *Shell) renderSettingsTab(c *ui.Context) {
 				}
 				settingSliderRow(c, "后台定时巡检", "定期接管未切换窗口时新启动的后台进程与黑名单程序", hkLabel, &hkSec, 0, 300, 10, func() {
 					s.cfg.HouseKeepingIntervalSec = int(hkSec)
-					dirty = true
+					dirtyDebounced = true
 				})
 
 				ui.Divider(c)
@@ -285,7 +334,7 @@ func (s *Shell) renderSettingsTab(c *ui.Context) {
 								if s.cfg.DCGraceSeconds > s.cfg.ACGraceSeconds {
 									s.cfg.DCGraceSeconds = s.cfg.ACGraceSeconds
 								}
-								dirty = true
+								dirtyDebounced = true
 							}
 						}
 						if ui.Switch(c, &s.cfg.ACBackgroundEco).Label("插电开启后台节能").Changed() {
@@ -322,7 +371,7 @@ func (s *Shell) renderSettingsTab(c *ui.Context) {
 				}
 				settingSliderRow(c, "电池模式 CPU 最大性能", "", cpuMaxLabel, &cpuMax, 50, 100, 5, func() {
 					s.cfg.DCMaxCPUStatePct = int(cpuMax)
-					dirty = true
+					dirtyDebounced = true
 				})
 
 				ui.Divider(c)
@@ -351,7 +400,7 @@ func (s *Shell) renderSettingsTab(c *ui.Context) {
 					if s.cfg.DCLowBatGraceSeconds > s.cfg.DCGraceSeconds {
 						s.cfg.DCLowBatGraceSeconds = s.cfg.DCGraceSeconds
 					}
-					dirty = true
+					dirtyDebounced = true
 				})
 
 				ui.Divider(c)
@@ -360,7 +409,7 @@ func (s *Shell) renderSettingsTab(c *ui.Context) {
 					if s.cfg.DCLowBatGraceSeconds > s.cfg.DCGraceSeconds {
 						s.cfg.DCGraceSeconds = s.cfg.DCLowBatGraceSeconds
 					}
-					dirty = true
+					dirtyDebounced = true
 				})
 			})
 
@@ -379,7 +428,7 @@ func (s *Shell) renderSettingsTab(c *ui.Context) {
 							})
 							if ui.StepSlider(c, &autoPctVal, 60, 95, 1).Label("自动清理阈值").Width(132).Changed() {
 								s.cfg.AutoCleanAbovePct = int(autoPctVal)
-								dirty = true
+								dirtyDebounced = true
 							}
 						}
 						if ui.Switch(c, &autoPctEnabled).Label("开启自动清理").Changed() {
@@ -447,9 +496,9 @@ func (s *Shell) renderSettingsTab(c *ui.Context) {
 
 				if s.cfg.EnableISLCGuard {
 					ui.Divider(c)
-					settingSliderRow(c, "待机缓存触发值", "", fmt.Sprintf("%.0f MB", s.cfg.ISLCStandbyMB), &s.cfg.ISLCStandbyMB, 1024, 16384, 512, func() { dirty = true })
+					settingSliderRow(c, "待机缓存触发值", "", fmt.Sprintf("%.0f MB", s.cfg.ISLCStandbyMB), &s.cfg.ISLCStandbyMB, 1024, 16384, 512, func() { dirtyDebounced = true })
 					ui.Divider(c)
-					settingSliderRow(c, "空闲内存下限", "", fmt.Sprintf("%.0f MB", s.cfg.ISLCFreeBelowMB), &s.cfg.ISLCFreeBelowMB, 256, 8192, 256, func() { dirty = true })
+					settingSliderRow(c, "空闲内存下限", "", fmt.Sprintf("%.0f MB", s.cfg.ISLCFreeBelowMB), &s.cfg.ISLCFreeBelowMB, 256, 8192, 256, func() { dirtyDebounced = true })
 				}
 
 				ui.Divider(c)
@@ -462,7 +511,7 @@ func (s *Shell) renderSettingsTab(c *ui.Context) {
 
 				if s.cfg.AutoCleanWSL {
 					ui.Divider(c)
-					settingSliderRow(c, "WSL2 触发阈值", "", fmt.Sprintf("%.0f MB", s.cfg.WSLThresholdMB), &s.cfg.WSLThresholdMB, 512, 8192, 256, func() { dirty = true })
+					settingSliderRow(c, "WSL2 触发阈值", "", fmt.Sprintf("%.0f MB", s.cfg.WSLThresholdMB), &s.cfg.WSLThresholdMB, 512, 8192, 256, func() { dirtyDebounced = true })
 				}
 			})
 
@@ -540,6 +589,7 @@ func (s *Shell) renderSettingsTab(c *ui.Context) {
 		keepDisCore := s.cfg.DisabledCoreWhitelist
 		keepCaps := s.cfg.ProcessMemoryCapsMB
 		keepPath := s.cfg.LastRegisteredExePath
+		prevVib := s.cfg.UIVibrancyMode
 		s.cfg = config.Default()
 		s.cfg.WhitelistRules = keepWL
 		s.cfg.BlacklistRules = keepBL
@@ -555,20 +605,22 @@ func (s *Shell) renderSettingsTab(c *ui.Context) {
 		}
 		dirty = true
 		trayVisualDirty = true
+		if prevVib != s.cfg.UIVibrancyMode {
+			vibrancyChanged = true
+		}
 		c.Toast("已恢复默认设置")
 	}
 
-	if dirty {
-		s.cfg.Normalize()
-		if !s.saveConfigOrToast() {
-			if s.pendingToast != "" {
-				c.Toast(s.pendingToast)
-				s.pendingToast = ""
-			}
+	if dirty || dirtyDebounced {
+		debounce := sliderCommitDebounce
+		if dirty {
+			debounce = 0
 		}
-		s.gov.ApplyPolicy(s.cfg)
-		if trayVisualDirty {
-			s.updateTrayAppearance(true)
+		s.commitConfig(debounce, trayVisualDirty, func(msg string) {
+			c.Toast(msg)
+		})
+		if vibrancyChanged {
+			s.applyVibrancyPreferenceChange()
 		}
 	}
 }

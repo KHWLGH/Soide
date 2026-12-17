@@ -49,21 +49,24 @@ type CoreWhitelistItem struct {
 }
 
 type ProcEntry struct {
-	Key            ProcKey
-	ParentPID      uint32
-	SessionID      uint32
-	Name           string
-	LowerName      string
-	PrivateWSBytes int64
-	CommitBytes    int64
-	WorkingSet     uintptr
-	PageFaults     uint32
-	TotalCPU100ns  int64
-	CPUPercent     float64
-	PageFaultDelta uint32
-	ExemptReason   ExemptionReason
-	IsBlacklisted  bool
-	MatchedRule    string
+	Key              ProcKey
+	ParentPID        uint32
+	SessionID        uint32
+	Name             string
+	LowerName        string
+	PrivateWSBytes   int64
+	CommitBytes      int64
+	WorkingSet       uintptr
+	PageFaults       uint32
+	HardFaults       uint32
+	TotalCPU100ns    int64
+	CPUPercent       float64
+	PageFaultDelta   uint32
+	HardFaultDelta   uint32
+	ExemptReason     ExemptionReason
+	SafeSession0Trim bool
+	IsBlacklisted    bool
+	MatchedRule      string
 }
 
 type SystemSnapshot struct {
@@ -82,8 +85,10 @@ type prevProcSample struct {
 	createTime    int64
 	totalCPU100ns int64
 	pageFaults    uint32
+	hardFaults    uint32
 	lastCPUPct    float64
 	lastPFDelta   uint32
+	lastHFDelta   uint32
 }
 
 const minCPUSampleWindow = 250 * time.Millisecond
@@ -176,19 +181,110 @@ var microWhitelist = map[string]string{
 	"qemu-system-x86_64.exe":        "虚拟机",
 }
 
-// CoreWhitelistItems returns all built-in protected process entries sorted by category and name.
-func CoreWhitelistItems() []CoreWhitelistItem {
-	out := make([]CoreWhitelistItem, 0, len(microWhitelist))
-	for name, cat := range microWhitelist {
-		out = append(out, CoreWhitelistItem{Name: name, Category: cat})
+var (
+	coreWhitelistOnce  sync.Once
+	coreWhitelistCache []CoreWhitelistItem
+)
+
+func coreCategoryOrder(cat string) int {
+	switch cat {
+	case "系统核心":
+		return 0
+	case "系统桌面":
+		return 1
+	case "系统音频":
+		return 2
+	case "系统终端":
+		return 3
+	case "输入法":
+		return 4
+	case "显卡与驱动":
+		return 5
+	case "代理与网络":
+		return 6
+	case "外设与工具":
+		return 7
+	case "虚拟机":
+		return 8
+	default:
+		return 9
 	}
-	sort.Slice(out, func(i, j int) bool {
-		if out[i].Category != out[j].Category {
-			return out[i].Category < out[j].Category
+}
+
+// CoreWhitelistItems returns all built-in protected process entries sorted by semantic category and name.
+// Cached once via sync.Once to avoid per-frame allocations and sorting in UI renders.
+func CoreWhitelistItems() []CoreWhitelistItem {
+	coreWhitelistOnce.Do(func() {
+		out := make([]CoreWhitelistItem, 0, len(microWhitelist))
+		for name, cat := range microWhitelist {
+			out = append(out, CoreWhitelistItem{Name: name, Category: cat})
 		}
-		return out[i].Name < out[j].Name
+		sort.Slice(out, func(i, j int) bool {
+			oi, oj := coreCategoryOrder(out[i].Category), coreCategoryOrder(out[j].Category)
+			if oi != oj {
+				return oi < oj
+			}
+			if out[i].Category != out[j].Category {
+				return out[i].Category < out[j].Category
+			}
+			return out[i].Name < out[j].Name
+		})
+		coreWhitelistCache = out
 	})
-	return out
+	return coreWhitelistCache
+}
+
+// Critical Session 0 processes whose working sets must never be trimmed directly.
+// Non-critical Session 0 services (e.g. SearchIndexer, vendor updaters, background agents)
+// are marked SafeSession0Trim so Quick Clean can reclaim their idle RAM without touching CPU priority.
+var criticalSession0Names = map[string]struct{}{
+	"system":                    {},
+	"registry":                  {},
+	"memcompression":            {},
+	"smss.exe":                  {},
+	"csrss.exe":                 {},
+	"wininit.exe":               {},
+	"winlogon.exe":              {},
+	"services.exe":              {},
+	"lsass.exe":                 {},
+	"lsaiso.exe":                {},
+	"svchost.exe":               {},
+	"dwm.exe":                   {},
+	"audiodg.exe":               {},
+	"fontdrvhost.exe":           {},
+	"spoolsv.exe":               {},
+	"msmpeng.exe":               {},
+	"nissrv.exe":                {},
+	"securityhealthservice.exe": {},
+	"sgrmbroker.exe":            {},
+	"wudfhost.exe":              {},
+	"dashost.exe":               {},
+	"conhost.exe":               {},
+	"taskhostw.exe":             {},
+	"sihost.exe":                {},
+	"werfault.exe":              {},
+	"vmmem":                     {},
+	"vmmemwsl":                  {},
+	"vmmemwsl.exe":              {},
+}
+
+// Multi-process browsers where a single audio-playing tab should only exempt the audio process
+// and its parent/root browser broker, NOT all 30+ sibling idle renderer tabs.
+var multiProcBrowsers = map[string]struct{}{
+	"chrome.exe":     {},
+	"msedge.exe":     {},
+	"brave.exe":      {},
+	"opera.exe":      {},
+	"vivaldi.exe":    {},
+	"firefox.exe":    {},
+	"browser.exe":    {},
+	"360chrome.exe":  {},
+	"360chromex.exe": {},
+	"qqbrowser.exe":  {},
+	"arc.exe":        {},
+	"waterfox.exe":   {},
+	"librewolf.exe":  {},
+	"zen.exe":        {},
 }
 
 // OS shell, terminal, and service launchers where upward parent-chain traversal stops.
@@ -470,6 +566,7 @@ func (s *Snapshotter) Capture(includeAudio bool) (*SystemSnapshot, error) {
 			totalCPU := spi.UserTime + spi.KernelTime
 			var cpuPct float64
 			var pfDelta uint32
+			var hfDelta uint32
 
 			if old, ok := s.prev[pid]; ok && old.createTime == spi.CreateTime {
 				if advanceWindow && wallDelta100ns > 0 {
@@ -480,9 +577,13 @@ func (s *Snapshotter) Capture(includeAudio bool) (*SystemSnapshot, error) {
 					if spi.PageFaultCount >= old.pageFaults {
 						pfDelta = spi.PageFaultCount - old.pageFaults
 					}
+					if spi.HardFaultCount >= old.hardFaults {
+						hfDelta = spi.HardFaultCount - old.hardFaults
+					}
 				} else {
 					cpuPct = old.lastCPUPct
 					pfDelta = old.lastPFDelta
+					hfDelta = old.lastHFDelta
 				}
 			}
 
@@ -491,8 +592,10 @@ func (s *Snapshotter) Capture(includeAudio bool) (*SystemSnapshot, error) {
 					createTime:    spi.CreateTime,
 					totalCPU100ns: totalCPU,
 					pageFaults:    spi.PageFaultCount,
+					hardFaults:    spi.HardFaultCount,
 					lastCPUPct:    cpuPct,
 					lastPFDelta:   pfDelta,
+					lastHFDelta:   hfDelta,
 				}
 			}
 
@@ -513,18 +616,28 @@ func (s *Snapshotter) Capture(includeAudio bool) (*SystemSnapshot, error) {
 				CommitBytes:    commitBytes,
 				WorkingSet:     spi.WorkingSetSize,
 				PageFaults:     spi.PageFaultCount,
+				HardFaults:     spi.HardFaultCount,
 				TotalCPU100ns:  totalCPU,
 				CPUPercent:     cpuPct,
 				PageFaultDelta: pfDelta,
+				HardFaultDelta: hfDelta,
 			}
 
 			// Precedence:
-			// 1. OS / Session 0 / Self safety floor
+			// 1. OS / Session 0 / Self safety floor (non-critical Session 0 services still allow safe WS-only trim)
 			// 2. User Whitelist (exact or wildcard)
 			// 3. User Blacklist (exact or wildcard — overrides built-in microWhitelist if user explicitly targeted it)
 			// 4. Built-in microWhitelist (unless explicitly disabled by user)
 			if pid == s.selfPID || pid <= 4 || spi.SessionId == 0 {
 				entry.ExemptReason = ExemptSelfOrSystem
+				if spi.SessionId == 0 && pid > 4 && pid != s.selfPID && lower != "" {
+					_, isCrit := criticalSession0Names[lower]
+					_, isCore := microWhitelist[lower]
+					_, isWL := s.matchWhitelistLocked(lower)
+					if !isCrit && !isCore && !isWL {
+						entry.SafeSession0Trim = true
+					}
+				}
 			} else if pat, ok := s.matchWhitelistLocked(lower); ok {
 				entry.ExemptReason = ExemptCustomWhitelist
 				entry.MatchedRule = pat
@@ -577,6 +690,19 @@ func (s *Snapshotter) Capture(includeAudio bool) (*SystemSnapshot, error) {
 
 	if len(audioPIDs) > 0 {
 		for audPID := range audioPIDs {
+			audProc, hasAud := snap.Procs[audPID]
+			if hasAud {
+				if _, isBrowser := multiProcBrowsers[audProc.LowerName]; isBrowser {
+					// For multi-process browsers, exempt only the active audio process and its
+					// upward browser broker chain so sibling idle tabs can still be reclaimed.
+					for _, member := range snap.expandAncestorsOnly(audPID) {
+						if p, ok := snap.Procs[member.PID]; ok && p.ExemptReason == ExemptNone && !p.IsBlacklisted {
+							p.ExemptReason = ExemptActiveAudio
+						}
+					}
+					continue
+				}
+			}
 			for _, member := range snap.ExpandAppTree(audPID) {
 				if p, ok := snap.Procs[member.PID]; ok && p.ExemptReason == ExemptNone && !p.IsBlacklisted {
 					p.ExemptReason = ExemptActiveAudio
@@ -606,6 +732,35 @@ func (s *Snapshotter) Capture(includeAudio bool) (*SystemSnapshot, error) {
 		}
 	}
 	return snap, nil
+}
+
+func (snap *SystemSnapshot) expandAncestorsOnly(targetPID uint32) []ProcKey {
+	cur, ok := snap.Procs[targetPID]
+	if !ok {
+		return nil
+	}
+	out := []ProcKey{cur.Key}
+	visited := make(map[uint32]struct{}, 6)
+	visited[cur.Key.PID] = struct{}{}
+	for cur.ParentPID != 0 {
+		if _, seen := visited[cur.ParentPID]; seen {
+			break
+		}
+		parent, exists := snap.Procs[cur.ParentPID]
+		if !exists || parent.SessionID == 0 {
+			break
+		}
+		if parent.Key.CreateTime > cur.Key.CreateTime+10_000_000 {
+			break
+		}
+		if _, stopHere := treeRootStoppers[parent.LowerName]; stopHere {
+			break
+		}
+		visited[parent.Key.PID] = struct{}{}
+		out = append(out, parent.Key)
+		cur = parent
+	}
+	return out
 }
 
 func (snap *SystemSnapshot) ExpandAppTree(targetPID uint32) []ProcKey {

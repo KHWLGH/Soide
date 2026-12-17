@@ -26,7 +26,11 @@ import (
 )
 
 const (
-	historyRingLen = 48
+	historyRingLen      = 48
+	activeUIMemLimit    = int64(128 << 20)
+	idleTrayMemLimit    = int64(32 << 20)
+	memLimitRelaxDelay  = 10 * time.Second
+	sliderCommitDebounce = 180 * time.Millisecond
 )
 
 type procStatusKind uint8
@@ -153,21 +157,42 @@ type Shell struct {
 	telemetryBusy     atomic.Bool
 	telemetryWantAud  atomic.Bool
 	telemetryWantFly  atomic.Bool
+	telemetryWantProc atomic.Bool
 	ruleCacheBusy     atomic.Bool
 	uiUpdatePending   atomic.Bool
 	trayUpdatePending atomic.Bool
+	flyoutVisible     atomic.Bool
 	activeTabAtomic   atomic.Int32
 	activeHotkey      string
 	lastTrayPct       int
 	lastTrayBat       bool
 	lastTrayWarn      int
 	lastTrayDanger    int
+	lastTrayDark      bool
+	trayDark          bool
+	lastTrayTooltip   string
 
 	mu                sync.Mutex
 	tray              *mygo.Tray
 	win               *mygo.Window
+	winVibrancy       mygo.Vibrancy
+	winReopening      bool
 	flyout            *mygo.Window
+	flyoutVibrancy    mygo.Vibrancy
+	flyoutDestroying  bool
+	memLimitTimer     *time.Timer
 	uninstallTrayHook func()
+
+	// Serialized async config commit queue (prevents disk fsync & ApplyPolicy from blocking UI frames).
+	asyncConfigCommit bool
+	commitMu          sync.Mutex
+	commitTimer       *time.Timer
+	commitWorkerBusy  bool
+	commitPending     bool
+	commitCfg         config.Config
+	commitRefreshTray bool
+	commitDoneCh      chan struct{}
+	configCommitHook  func(cfg config.Config) error
 
 	// Testability hooks (nil uses production mygo / winapi implementations).
 	uiRunner             func(fn func())
@@ -186,12 +211,15 @@ type Shell struct {
 	openURLHook          func(rawURL string) error
 
 	// View state (read/mutated strictly on MyGo main thread)
-	activeTab          int // 0=概览, 1=进程, 2=名单, 3=日志, 4=设置
-	sortMode           int
-	lastUIRefresh      time.Time
-	pendingToast       string
-	flyoutErrMsg       string
-	pendingFlyoutToast string
+	activeTab             int // 0=概览, 1=进程, 2=名单, 3=日志, 4=设置, 5=关于
+	sortMode              int
+	lastUIRefresh         time.Time
+	flyoutOpenedAt        time.Time
+	flyoutHiddenAt        time.Time
+	flyoutDismissedByBlur bool
+	pendingToast          string
+	flyoutErrMsg          string
+	pendingFlyoutToast    string
 	queuedRowAction    pendingRowAction
 	memStatus          winapi.MemoryStatusEx
 	memList            winapi.SystemMemoryListInformation
@@ -240,24 +268,38 @@ type Shell struct {
 	flyoutPauseMenuOpen  bool
 
 	// Rules manager (Whitelist / Blacklist / Caps / Core Protection) & Popover/Modal state
-	quickPolicyOpen    bool
-	ruleSubTab         int
-	ruleSearch         string
-	rulePatternInput   string
-	ruleNoteInput      string
-	ruleEditIndex      int
-	rulePickerModal    bool
-	rulePickerQuery    string
-	ruleClearConfirm   bool
-	capRuleNameInput   string
-	capRuleMBInput     string
-	capPickerModal     bool
-	capPickerQuery     string
-	runningProcSummary []runningProcCount
+	quickPolicyOpen     bool
+	ruleSubTab          int
+	ruleSearch          string
+	rulePatternInput    string
+	ruleNoteInput       string
+	ruleEditIndex       int
+	rulePickerModal     bool
+	rulePickerQuery     string
+	ruleClearConfirm    bool
+	capRuleNameInput    string
+	capRuleMBInput      string
+	capPickerModal      bool
+	capPickerQuery      string
+	runningProcSummary  []runningProcCount
+	procSummaryVersion  uint64
+	ruleMatchCacheVer   uint64
+	ruleMatchCache      map[string]ruleMatchSummary
+	ruleListState       ui.ListState
+	capListState        ui.ListState
+	coreListState       ui.ListState
+	rulePickerListState ui.ListState
+	capPickerListState  ui.ListState
 
-	// Activity log view state
-	logFilterKind int
-	logSearch     string
+	// Activity log view state & filtered cache
+	logFilterKind     int
+	logSearch         string
+	logListState      ui.ListState
+	logCacheVer       uint64
+	logCacheFilter    int
+	logCacheSearch    string
+	logCacheTotal     int
+	logCachedFiltered []engine.ActivityEntry
 
 	exclusionsEdit   string
 	hotkeyEdit       string
@@ -421,6 +463,13 @@ func (s *Shell) destroyTray() {
 
 func (s *Shell) cleanupOnQuit() {
 	s.explicitQuit.Store(true)
+	s.flushPendingConfigCommit()
+	s.mu.Lock()
+	if s.memLimitTimer != nil {
+		s.memLimitTimer.Stop()
+		s.memLimitTimer = nil
+	}
+	s.mu.Unlock()
 	if s.uninstallTrayHook != nil {
 		s.uninstallTrayHook()
 		s.uninstallTrayHook = nil
@@ -429,28 +478,345 @@ func (s *Shell) cleanupOnQuit() {
 		s.unregisterHotkey(s.activeHotkey)
 		s.activeHotkey = ""
 	}
+	s.destroyTrayFlyout()
 	s.destroyTray()
 	s.gov.Stop()
 }
 
+func cloneConfigForAsync(cfg config.Config) config.Config {
+	cp := cfg
+	if cfg.WhitelistRules != nil {
+		cp.WhitelistRules = append([]config.ProcessRule(nil), cfg.WhitelistRules...)
+	}
+	if cfg.BlacklistRules != nil {
+		cp.BlacklistRules = append([]config.ProcessRule(nil), cfg.BlacklistRules...)
+	}
+	if cfg.DisabledCoreWhitelist != nil {
+		cp.DisabledCoreWhitelist = append([]string(nil), cfg.DisabledCoreWhitelist...)
+	}
+	if cfg.CustomExclusions != nil {
+		cp.CustomExclusions = append([]string(nil), cfg.CustomExclusions...)
+	}
+	if cfg.ProcessMemoryCapsMB != nil {
+		cp.ProcessMemoryCapsMB = make(map[string]int, len(cfg.ProcessMemoryCapsMB))
+		for k, v := range cfg.ProcessMemoryCapsMB {
+			cp.ProcessMemoryCapsMB[k] = v
+		}
+	}
+	return cp
+}
+
+func (s *Shell) reportConfigSaveError(err error) {
+	if err == nil {
+		return
+	}
+	msg := fmt.Sprintf("配置保存失败（%v）", err)
+	s.logf("[Config] Save(%s) failed: %v", s.cfgPath, err)
+	if s.hasOpenWindow() {
+		s.pendingToast = msg
+		s.invalidateWindow()
+	} else {
+		if s.hasFlyout() {
+			s.flyoutErrMsg = msg
+			s.pendingFlyoutToast = msg
+			s.invalidateFlyout()
+		}
+		s.notifyUser("Soide · 配置保存失败", msg, false)
+	}
+}
+
 func (s *Shell) saveConfigOrToast() bool {
 	if err := s.cfg.Save(s.cfgPath); err != nil {
-		msg := fmt.Sprintf("配置保存失败（%v）", err)
-		s.logf("[Config] Save(%s) failed: %v", s.cfgPath, err)
-		if s.hasOpenWindow() {
-			s.pendingToast = msg
-			s.invalidateWindow()
-		} else {
-			if s.hasFlyout() {
-				s.flyoutErrMsg = msg
-				s.pendingFlyoutToast = msg
-				s.invalidateFlyout()
-			}
-			s.notifyUser("Soide · 配置保存失败", msg, false)
-		}
+		s.reportConfigSaveError(err)
 		return false
 	}
 	return true
+}
+
+// commitConfig persists s.cfg and applies it to Governor.
+// In live GUI runs (asyncConfigCommit=true), disk fsync and OS policy application execute on a
+// serialized background worker with optional debounce (for sliders) so UI frames never stutter.
+func (s *Shell) commitConfig(debounce time.Duration, refreshTray bool, syncOnError func(errMsg string)) bool {
+	s.cfg.Normalize()
+	if !s.asyncConfigCommit {
+		savedOK := s.saveConfigOrToast()
+		if !savedOK && syncOnError != nil && s.pendingToast != "" {
+			msg := s.pendingToast
+			s.pendingToast = ""
+			syncOnError(msg)
+		}
+		s.gov.ApplyPolicy(s.cfg)
+		if refreshTray {
+			s.updateTrayAppearance(true)
+		}
+		s.invalidateWindow()
+		s.invalidateFlyout()
+		return savedOK
+	}
+
+	snap := cloneConfigForAsync(s.cfg)
+	s.commitMu.Lock()
+	s.commitCfg = snap
+	s.commitPending = true
+	if refreshTray {
+		s.commitRefreshTray = true
+	}
+	if s.commitDoneCh == nil {
+		s.commitDoneCh = make(chan struct{})
+	}
+	if s.commitTimer != nil {
+		s.commitTimer.Stop()
+		s.commitTimer = nil
+	}
+	if debounce > 0 {
+		s.commitTimer = time.AfterFunc(debounce, func() {
+			s.startConfigCommitWorker()
+		})
+		s.commitMu.Unlock()
+	} else {
+		s.commitMu.Unlock()
+		s.startConfigCommitWorker()
+	}
+	return true
+}
+
+func (s *Shell) startConfigCommitWorker() {
+	s.commitMu.Lock()
+	if s.commitWorkerBusy || !s.commitPending {
+		s.commitMu.Unlock()
+		return
+	}
+	s.commitWorkerBusy = true
+	s.commitMu.Unlock()
+
+	go func() {
+		for {
+			s.commitMu.Lock()
+			if !s.commitPending {
+				s.commitWorkerBusy = false
+				if s.commitDoneCh != nil {
+					close(s.commitDoneCh)
+					s.commitDoneCh = nil
+				}
+				s.commitMu.Unlock()
+				return
+			}
+			cfgSnap := s.commitCfg
+			wantTray := s.commitRefreshTray
+			s.commitPending = false
+			s.commitRefreshTray = false
+			hook := s.configCommitHook
+			cfgPath := s.cfgPath
+			s.commitMu.Unlock()
+
+			var saveErr error
+			if hook != nil {
+				saveErr = hook(cfgSnap)
+			} else {
+				saveErr = cfgSnap.Save(cfgPath)
+			}
+			if !s.explicitQuit.Load() {
+				s.gov.ApplyPolicy(cfgSnap)
+			}
+
+			s.runOnUI(func() {
+				if s.explicitQuit.Load() {
+					return
+				}
+				if saveErr != nil {
+					s.reportConfigSaveError(saveErr)
+				} else if s.hasFlyout() {
+					s.flyoutErrMsg = ""
+				}
+				if wantTray {
+					s.updateTrayAppearance(true)
+				}
+				s.cappedCount = s.extGuard.ActiveCapCount()
+				s.invalidateWindow()
+				s.invalidateFlyout()
+			})
+		}
+	}()
+}
+
+// flushPendingConfigCommit synchronously saves any debounced config edit before shutdown.
+func (s *Shell) flushPendingConfigCommit() {
+	s.commitMu.Lock()
+	if s.commitTimer != nil {
+		s.commitTimer.Stop()
+		s.commitTimer = nil
+	}
+	hasPending := s.commitPending
+	cfgSnap := s.commitCfg
+	s.commitPending = false
+	doneCh := s.commitDoneCh
+	hook := s.configCommitHook
+	cfgPath := s.cfgPath
+	s.commitMu.Unlock()
+
+	if hasPending {
+		if hook != nil {
+			_ = hook(cfgSnap)
+		} else {
+			_ = cfgSnap.Save(cfgPath)
+		}
+	}
+	if doneCh != nil {
+		select {
+		case <-doneCh:
+		case <-time.After(1500 * time.Millisecond):
+		}
+	}
+}
+
+func (s *Shell) boostMemoryLimitForUI() {
+	s.mu.Lock()
+	if s.memLimitTimer != nil {
+		s.memLimitTimer.Stop()
+		s.memLimitTimer = nil
+	}
+	s.mu.Unlock()
+	debug.SetMemoryLimit(activeUIMemLimit)
+}
+
+func (s *Shell) syncMemoryLimit() {
+	active := s.hasOpenWindow() || s.hasFlyout()
+	s.mu.Lock()
+	if s.memLimitTimer != nil {
+		s.memLimitTimer.Stop()
+		s.memLimitTimer = nil
+	}
+	if active {
+		s.mu.Unlock()
+		debug.SetMemoryLimit(activeUIMemLimit)
+		return
+	}
+	if s.explicitQuit.Load() {
+		s.mu.Unlock()
+		return
+	}
+	s.memLimitTimer = time.AfterFunc(memLimitRelaxDelay, func() {
+		if s.explicitQuit.Load() || s.hasOpenWindow() || s.hasFlyout() {
+			return
+		}
+		debug.SetMemoryLimit(idleTrayMemLimit)
+		runtime.GC()
+		debug.FreeOSMemory()
+	})
+	s.mu.Unlock()
+}
+
+func (s *Shell) setOverlayModeAsync(targetIdx, prevIdx int, fromFlyout bool) {
+	go func() {
+		err := s.gov.SetOverlayMode(targetIdx)
+		s.runOnUI(func() {
+			if s.explicitQuit.Load() {
+				return
+			}
+			if err != nil {
+				s.overlayMode = prevIdx
+				msg := "当前系统不支持切换电源模式"
+				if fromFlyout {
+					s.flyoutErrMsg = msg
+					s.pendingFlyoutToast = msg
+				} else {
+					s.pendingToast = msg
+				}
+			} else {
+				s.overlayMode = targetIdx
+				if fromFlyout {
+					s.flyoutErrMsg = ""
+				}
+			}
+			s.invalidateWindow()
+			s.invalidateFlyout()
+		})
+	}()
+}
+
+func (s *Shell) mutateProcessDyeAsync(key engine.ProcKey, name string, dye bool, fromFlyout bool) {
+	go func() {
+		var ok bool
+		if dye {
+			ok = s.ledger.ApplyBackgroundDye(key)
+		} else {
+			ok = s.ledger.RestoreProcess(key)
+		}
+		s.runOnUI(func() {
+			if s.explicitQuit.Load() {
+				return
+			}
+			var msg string
+			if !ok {
+				if dye {
+					msg = fmt.Sprintf("无法设置 %s（权限不足或已退出）", name)
+				} else {
+					msg = fmt.Sprintf("无法恢复 %s（权限不足或已退出）", name)
+				}
+				if fromFlyout {
+					s.flyoutErrMsg = msg
+					s.pendingFlyoutToast = msg
+				} else {
+					s.pendingToast = msg
+				}
+			} else {
+				if dye {
+					msg = fmt.Sprintf("已将 %s 设为节能模式", name)
+				} else {
+					msg = fmt.Sprintf("已恢复 %s 默认优先级", name)
+				}
+				if fromFlyout {
+					s.flyoutErrMsg = ""
+				} else {
+					s.pendingToast = msg
+				}
+			}
+			if s.hasFlyout() {
+				s.refreshFlyoutDataAsync()
+			}
+			if s.hasOpenWindow() && s.activeTab == 1 {
+				s.rebuildProcessRowsAsync()
+			}
+			s.invalidateWindow()
+			s.invalidateFlyout()
+		})
+	}()
+}
+
+func (s *Shell) applyVibrancyPreferenceChange() {
+	// Destroy cached flyout so next open uses the updated vibrancy surface.
+	s.destroyTrayFlyout()
+
+	s.mu.Lock()
+	w := s.win
+	needWinRecreate := w != nil && s.winVibrancy != s.desiredWindowVibrancy()
+	s.mu.Unlock()
+
+	if needWinRecreate && !s.explicitQuit.Load() {
+		go func() {
+			s.runOnUI(func() {
+				if s.explicitQuit.Load() {
+					return
+				}
+				s.mu.Lock()
+				cur := s.win
+				if cur == nil || s.winVibrancy == s.desiredWindowVibrancy() {
+					s.mu.Unlock()
+					return
+				}
+				s.winReopening = true
+				s.win = nil
+				s.mu.Unlock()
+
+				cur.Destroy()
+
+				s.mu.Lock()
+				s.winReopening = false
+				s.mu.Unlock()
+				s.OpenOrFocusConsole()
+			})
+		}()
+	}
 }
 
 // notifyUser delivers immediate visual feedback: in-window Toast when the console is open,
@@ -487,6 +853,7 @@ func (s *Shell) notifyUser(title, body string, isAuto bool) {
 }
 
 func (s *Shell) Run(forceMinimized bool) error {
+	s.asyncConfigCommit = true
 	mygo.App.SetName("Soide")
 	if !mygo.App.RequestSingleInstanceLock() {
 		return nil
@@ -524,9 +891,10 @@ func (s *Shell) Run(forceMinimized bool) error {
 			hasWin := s.hasOpenWindow()
 			hasFly := s.hasFlyout()
 			needAudio := hasWin && s.activeTabAtomic.Load() == 1
+			needSnap := needAudio || hasFly
 			var sample telemetrySample
 			if hasWin || hasFly {
-				sample = s.collectTelemetrySample(needAudio)
+				sample = s.collectTelemetrySampleScoped(needAudio, needSnap)
 			}
 			s.runOnUI(func() {
 				if s.explicitQuit.Load() {
@@ -539,7 +907,7 @@ func (s *Shell) Run(forceMinimized bool) error {
 					s.invalidateWindow()
 					s.invalidateFlyout()
 				}
-				s.updateTrayAppearance(false)
+				s.updateTrayAppearanceWithSample(sample.memStatus, sample.hasMemStatus, sample.powerSnap, false)
 			})
 		}()
 	})
@@ -553,11 +921,19 @@ func (s *Shell) Run(forceMinimized bool) error {
 		}
 		go func() {
 			defer s.trayUpdatePending.Store(false)
+			ps := s.gov.CachedPowerState()
+			if ps.DisplayState == winapi.DisplayStateOff {
+				return
+			}
+			ms, err := winapi.QueryGlobalMemoryStatus()
+			if err != nil {
+				return
+			}
 			s.runOnUI(func() {
 				if s.explicitQuit.Load() {
 					return
 				}
-				s.updateTrayAppearance(false)
+				s.updateTrayAppearanceWithSample(ms, true, ps, false)
 			})
 		}()
 	})
@@ -593,9 +969,7 @@ func (s *Shell) Run(forceMinimized bool) error {
 		if !forceMinimized && !s.cfg.StartMinimized {
 			s.OpenOrFocusConsole()
 		} else {
-			runtime.GC()
-			debug.FreeOSMemory()
-			winapi.OptimizeSelfResources()
+			s.syncMemoryLimit()
 		}
 	})
 
@@ -630,6 +1004,9 @@ func (s *Shell) hasOpenWindow() bool {
 }
 
 func (s *Shell) hasFlyout() bool {
+	if !s.flyoutVisible.Load() {
+		return false
+	}
 	s.mu.Lock()
 	ok := s.flyout != nil
 	s.mu.Unlock()
@@ -637,6 +1014,8 @@ func (s *Shell) hasFlyout() bool {
 }
 
 func (s *Shell) OpenOrFocusConsole() {
+	s.boostMemoryLimitForUI()
+
 	s.mu.Lock()
 	existing := s.win
 	s.mu.Unlock()
@@ -658,6 +1037,7 @@ func (s *Shell) OpenOrFocusConsole() {
 		s.refreshRuleMatchCacheAsync()
 	}
 
+	vib := s.desiredWindowVibrancy()
 	win := mygo.NewWindow(mygo.WindowOptions{
 		Title:          "Soide",
 		Width:          980,
@@ -666,13 +1046,14 @@ func (s *Shell) OpenOrFocusConsole() {
 		MinHeight:      580,
 		TitleBarStyle:  mygo.TitleBarHidden,
 		TitleBarHeight: 40,
-		Vibrancy:       mygo.VibrancyWindow,
+		Vibrancy:       vib,
 		Content:        ui.View(s.view),
 	})
 	_ = win.SetIcon(RenderAppIconPNG())
 
 	s.mu.Lock()
 	s.win = win
+	s.winVibrancy = vib
 	s.mu.Unlock()
 
 	win.OnClosed(func() {
@@ -680,15 +1061,14 @@ func (s *Shell) OpenOrFocusConsole() {
 		if s.win == win {
 			s.win = nil
 		}
+		reopening := s.winReopening
 		s.mu.Unlock()
 
+		if reopening {
+			return
+		}
 		s.handleMainWindowClosed()
-
-		time.AfterFunc(200*time.Millisecond, func() {
-			runtime.GC()
-			debug.FreeOSMemory()
-			winapi.OptimizeSelfResources()
-		})
+		s.syncMemoryLimit()
 	})
 }
 
@@ -697,6 +1077,8 @@ func (s *Shell) handleMainWindowClosed() {
 	s.allProcs = nil
 	s.filteredProcs = nil
 	s.runningProcSummary = nil
+	s.ruleMatchCache = nil
+	s.logCachedFiltered = nil
 	s.selectedProc = -1
 	s.selectedKey = engine.ProcKey{}
 	s.menuTargetKey = engine.ProcKey{}
@@ -958,6 +1340,8 @@ func (s *Shell) initSystemTray() {
 	s.mu.Lock()
 	s.tray = tray
 	s.mu.Unlock()
+	s.trayDark = tray.Dark()
+	s.lastTrayDark = s.trayDark
 
 	tray.OnClick(func() {
 		s.executeTrayAction(s.cfg.TrayLeftClickAction)
@@ -986,6 +1370,7 @@ func (s *Shell) initSystemTray() {
 	})
 
 	tray.OnAppearanceChange(func() {
+		s.trayDark = tray.Dark()
 		s.updateTrayAppearance(true)
 	})
 }
@@ -1028,17 +1413,10 @@ func (s *Shell) buildTrayContextMenu() *mygo.Menu {
 	applyMenuCfg := func(mut func(*config.Config), toast string, refreshTray bool) func(*mygo.MenuItem, *mygo.Window) {
 		return func(*mygo.MenuItem, *mygo.Window) {
 			mut(&s.cfg)
-			s.cfg.Normalize()
-			s.saveConfigOrToast()
-			s.gov.ApplyPolicy(s.cfg)
-			if refreshTray {
-				s.updateTrayAppearance(true)
-			}
+			s.commitConfig(0, refreshTray, nil)
 			if toast != "" {
 				s.notifyUser("Soide", toast, false)
 			}
-			s.invalidateWindow()
-			s.invalidateFlyout()
 		}
 	}
 
@@ -1047,7 +1425,7 @@ func (s *Shell) buildTrayContextMenu() *mygo.Menu {
 	}
 
 	// Power & Eco Quick Custom Submenu
-	curOverlay := s.gov.CurrentOverlayMode()
+	curOverlay := s.overlayMode
 	setOverlayItem := func(label string, idx int) *mygo.MenuItem {
 		targetIdx := idx
 		lbl := label
@@ -1056,11 +1434,9 @@ func (s *Shell) buildTrayContextMenu() *mygo.Menu {
 			Type:    mygo.MenuItemCheckbox,
 			Checked: curOverlay == targetIdx,
 			Click: func(*mygo.MenuItem, *mygo.Window) {
-				if err := s.gov.SetOverlayMode(targetIdx); err == nil {
-					s.overlayMode = targetIdx
-					s.invalidateWindow()
-					s.invalidateFlyout()
-				}
+				prev := s.overlayMode
+				s.overlayMode = targetIdx
+				s.setOverlayModeAsync(targetIdx, prev, false)
 			},
 		}
 	}
@@ -1087,6 +1463,18 @@ func (s *Shell) buildTrayContextMenu() *mygo.Menu {
 			Type:    mygo.MenuItemCheckbox,
 			Checked: s.cfg.ACBackgroundEco,
 			Click:   applyMenuCfg(func(c *config.Config) { c.ACBackgroundEco = !c.ACBackgroundEco }, "", false),
+		},
+		{
+			Label:   "动态抗卡顿守护 (ProBalance)",
+			Type:    mygo.MenuItemCheckbox,
+			Checked: s.cfg.EnableProBalance,
+			Click:   applyMenuCfg(func(c *config.Config) { c.EnableProBalance = !c.EnableProBalance }, "", false),
+		},
+		{
+			Label:   "全屏游戏高精度定时器",
+			Type:    mygo.MenuItemCheckbox,
+			Checked: s.cfg.EnableGameTimerBoost,
+			Click:   applyMenuCfg(func(c *config.Config) { c.EnableGameTimerBoost = !c.EnableGameTimerBoost }, "", false),
 		},
 		{
 			Label:   "黑名单前台也保持节能",
@@ -1464,20 +1852,33 @@ func (s *Shell) buildTrayContextMenu() *mygo.Menu {
 }
 
 func (s *Shell) updateTrayAppearance(force bool) {
+	ps := s.gov.CachedPowerState()
+	if !force && ps.DisplayState == winapi.DisplayStateOff {
+		return
+	}
+	ms, err := winapi.QueryGlobalMemoryStatus()
+	if err != nil {
+		return
+	}
+	s.updateTrayAppearanceWithSample(ms, true, ps, force)
+}
+
+func (s *Shell) updateTrayAppearanceWithSample(ms winapi.MemoryStatusEx, hasMS bool, ps winapi.PowerStateSnapshot, force bool) {
 	s.mu.Lock()
 	tray := s.tray
 	s.mu.Unlock()
 	if tray == nil {
 		return
 	}
-	ps := s.gov.CurrentPowerState()
 	if !force && ps.DisplayState == winapi.DisplayStateOff {
 		return
 	}
-
-	ms, err := winapi.QueryGlobalMemoryStatus()
-	if err != nil {
-		return
+	if !hasMS {
+		var err error
+		ms, err = winapi.QueryGlobalMemoryStatus()
+		if err != nil {
+			return
+		}
 	}
 	onBat := ps.OnBattery || ps.BatterySaverOn
 	pct := int(ms.MemoryLoad)
@@ -1485,21 +1886,27 @@ func (s *Shell) updateTrayAppearance(force bool) {
 		pct = 99
 	}
 
-	if !force &&
-		pct == s.lastTrayPct &&
-		onBat == s.lastTrayBat &&
-		s.cfg.TrayWarnPct == s.lastTrayWarn &&
-		s.cfg.TrayDangerPct == s.lastTrayDanger {
-		return
-	}
-	s.lastTrayPct = pct
-	s.lastTrayBat = onBat
-	s.lastTrayWarn = s.cfg.TrayWarnPct
-	s.lastTrayDanger = s.cfg.TrayDangerPct
+	iconDirty := force ||
+		pct != s.lastTrayPct ||
+		onBat != s.lastTrayBat ||
+		s.cfg.TrayWarnPct != s.lastTrayWarn ||
+		s.cfg.TrayDangerPct != s.lastTrayDanger ||
+		s.trayDark != s.lastTrayDark
 
-	dark := tray.Dark()
-	_ = tray.SetIcon(RenderDynamicTrayPNGWithThresholds(dark, pct, onBat, s.cfg.TrayWarnPct, s.cfg.TrayDangerPct), false)
-	tray.SetToolTip(s.buildTrayTooltip(ms, ps))
+	if iconDirty {
+		s.lastTrayPct = pct
+		s.lastTrayBat = onBat
+		s.lastTrayWarn = s.cfg.TrayWarnPct
+		s.lastTrayDanger = s.cfg.TrayDangerPct
+		s.lastTrayDark = s.trayDark
+		_ = tray.SetIcon(RenderDynamicTrayPNGWithThresholds(s.trayDark, pct, onBat, s.cfg.TrayWarnPct, s.cfg.TrayDangerPct), false)
+	}
+
+	tip := s.buildTrayTooltip(ms, ps)
+	if force || tip != s.lastTrayTooltip {
+		s.lastTrayTooltip = tip
+		tray.SetToolTip(tip)
+	}
 }
 
 func (s *Shell) buildTrayTooltip(ms winapi.MemoryStatusEx, ps winapi.PowerStateSnapshot) string {
@@ -1598,7 +2005,7 @@ func (s *Shell) refreshAutostartAsync(syncExePath bool) {
 			s.autostartEnabled = registered
 			if updatedExePath {
 				s.cfg.LastRegisteredExePath = exe
-				s.saveConfigOrToast()
+				s.commitConfig(0, false, nil)
 			}
 			s.invalidateWindow()
 		})
@@ -1631,9 +2038,7 @@ func (s *Shell) setAutostartAsync(target bool) {
 					s.cfg.LastRegisteredExePath = ""
 					s.pendingToast = "已关闭开机自启"
 				}
-				s.cfg.Normalize()
-				s.saveConfigOrToast()
-				s.gov.ApplyPolicy(s.cfg)
+				s.commitConfig(0, false, nil)
 			}
 			s.invalidateWindow()
 		})
@@ -1656,6 +2061,10 @@ func (s *Shell) pushHistorySample() {
 }
 
 func (s *Shell) collectTelemetrySample(includeAudio bool) telemetrySample {
+	return s.collectTelemetrySampleScoped(includeAudio, true)
+}
+
+func (s *Shell) collectTelemetrySampleScoped(includeAudio bool, includeProcessSnap bool) telemetrySample {
 	sample := telemetrySample{
 		takenAt:          time.Now(),
 		powerSnap:        s.gov.CurrentPowerState(),
@@ -1679,8 +2088,10 @@ func (s *Shell) collectTelemetrySample(includeAudio bool) telemetrySample {
 		sample.fileCacheInfo = fc
 		sample.hasFileCache = true
 	}
-	if snap, err := s.snapshotter.Capture(includeAudio); err == nil {
-		sample.snap = snap
+	if includeProcessSnap || includeAudio {
+		if snap, err := s.snapshotter.Capture(includeAudio); err == nil {
+			sample.snap = snap
+		}
 	}
 	return sample
 }
@@ -1727,9 +2138,11 @@ func (s *Shell) refreshTelemetryAsync(withProcessList bool, withFlyout bool) {
 	s.lastUIRefresh = time.Now()
 	if withProcessList {
 		s.telemetryWantAud.Store(true)
+		s.telemetryWantProc.Store(true)
 	}
 	if withFlyout {
 		s.telemetryWantFly.Store(true)
+		s.telemetryWantProc.Store(true)
 	}
 	if !s.telemetryBusy.CompareAndSwap(false, true) {
 		return
@@ -1742,7 +2155,8 @@ func (s *Shell) refreshTelemetryAsync(withProcessList bool, withFlyout bool) {
 			}
 			wantAud := s.telemetryWantAud.Swap(false)
 			wantFly := s.telemetryWantFly.Swap(false)
-			sample := s.collectTelemetrySample(wantAud)
+			wantProc := s.telemetryWantProc.Swap(false)
+			sample := s.collectTelemetrySampleScoped(wantAud, wantProc || wantAud || wantFly)
 			s.runOnUI(func() {
 				if s.explicitQuit.Load() {
 					return
@@ -1750,7 +2164,7 @@ func (s *Shell) refreshTelemetryAsync(withProcessList bool, withFlyout bool) {
 				winOpen := s.hasOpenWindow()
 				flyOpen := s.hasFlyout()
 				s.applyTelemetrySample(sample, wantAud && winOpen && s.activeTab == 1, wantFly || flyOpen)
-				s.updateTrayAppearance(false)
+				s.updateTrayAppearanceWithSample(sample.memStatus, sample.hasMemStatus, sample.powerSnap, false)
 				if winOpen {
 					s.invalidateWindow()
 				}
@@ -1758,7 +2172,7 @@ func (s *Shell) refreshTelemetryAsync(withProcessList bool, withFlyout bool) {
 					s.invalidateFlyout()
 				}
 			})
-			if !s.telemetryWantAud.Load() && !s.telemetryWantFly.Load() {
+			if !s.telemetryWantAud.Load() && !s.telemetryWantFly.Load() && !s.telemetryWantProc.Load() {
 				return
 			}
 		}
@@ -2060,9 +2474,9 @@ func (s *Shell) view(c *ui.Context) {
 	}
 
 	onBat := s.powerSnap.OnBattery || s.powerSnap.BatterySaverOn
-	refreshInterval := 1500 * time.Millisecond
+	refreshInterval := 2000 * time.Millisecond
 	if onBat {
-		refreshInterval = 4000 * time.Millisecond
+		refreshInterval = 4500 * time.Millisecond
 	}
 
 	// Zero-FPS freeze while monitor is off: wake up automatically via handleDisplayTransition when lit.
@@ -2073,7 +2487,6 @@ func (s *Shell) view(c *ui.Context) {
 			if s.activeTab == 2 && len(s.runningProcSummary) == 0 {
 				s.refreshRuleMatchCacheAsync()
 			}
-			s.updateTrayAppearance(false)
 			c.After(refreshInterval)
 		} else {
 			c.After(refreshInterval - elapsed)

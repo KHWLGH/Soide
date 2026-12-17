@@ -142,12 +142,7 @@ func (s *Shell) renderOverviewTab(c *ui.Context) {
 					prevMode := s.overlayMode
 					ui.Segmented(c, &s.overlayMode, "能效", "平衡", "性能")
 					if s.overlayMode != prevMode {
-						if err := s.gov.SetOverlayMode(s.overlayMode); err != nil {
-							s.overlayMode = prevMode
-							c.Toast("当前系统不支持切换电源模式")
-						} else {
-							s.invalidateFlyout()
-						}
+						s.setOverlayModeAsync(s.overlayMode, prevMode, false)
 					}
 				})
 
@@ -345,7 +340,8 @@ func (s *Shell) renderQuickPolicyPopover(c *ui.Context) {
 			})
 		}
 
-		popSwitchRow("插电时启用后台节能", "关闭后插电仅执行黑名单规则", &s.cfg.ACBackgroundEco)
+		popSwitchRow("动态抗卡顿守护 (ProBalance)", "CPU 繁忙时自动压制高负载后台，优先保障前台跟手", &s.cfg.EnableProBalance)
+		popSwitchRow("插电时启用后台节能", "关闭后插电仅执行黑名单与抗卡顿规则", &s.cfg.ACBackgroundEco)
 		popSwitchRow("离电关闭 CPU 睿频", "使用电池时显著降低机身发热和功耗", &s.cfg.DisableCPUBoostOnDC)
 		hzSub := "使用电池时自动降为 60Hz，插电自动恢复"
 		if s.displayHz > 0 {

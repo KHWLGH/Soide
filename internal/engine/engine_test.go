@@ -451,6 +451,8 @@ type synthProcSpec struct {
 	ws         uintptr
 	privPages  uintptr
 	pagefile   uintptr
+	pageFaults uint32
+	hardFaults uint32
 }
 
 func buildSynthSysProcBuf(specs []synthProcSpec) ([]byte, [][]uint16) {
@@ -468,6 +470,8 @@ func buildSynthSysProcBuf(specs []synthProcSpec) ([]byte, [][]uint16) {
 		spi.SessionId = sp.sessionID
 		spi.CreateTime = sp.createTime
 		spi.UserTime = sp.cpu100ns
+		spi.PageFaultCount = sp.pageFaults
+		spi.HardFaultCount = sp.hardFaults
 		spi.WorkingSetPrivateSize = sp.privWS
 		spi.WorkingSetSize = sp.ws
 		spi.PrivatePageCount = sp.privPages
@@ -1974,5 +1978,436 @@ func TestGovernorPowerBroadcastNonBlockingAndDecoupled(t *testing.T) {
 	case <-stopDone:
 	case <-time.After(2 * time.Second):
 		t.Fatal("Governor.Stop() timed out waiting for PowerEventLoop")
+	}
+}
+
+func TestTwoStageQuickCleanBrowserAudioSafeSession0CooldownAndColdHot(t *testing.T) {
+	snap := NewSnapshotter()
+	led := NewLedger()
+	reap := NewReaper(snap, led)
+	cfg := config.Default()
+	gov := NewGovernor(snap, led, reap, nil, cfg, nil)
+	defer reap.Close()
+
+	// Process topology:
+	// - 6001: chrome.exe (root browser)
+	// - 6002: chrome.exe (child audio renderer — playing audio!)
+	// - 6003: chrome.exe (sibling idle renderer — MUST NOT be audio-exempt!)
+	// - 6004: searchindexer.exe (Session 0 non-critical service — safe WS trim, NO dye!)
+	// - 6005: csrss.exe (Session 0 critical — MUST NOT be trimmed!)
+	// - 6006: sandboxed.exe (openVerified denied -> openQuota fallback trims WS without dyeing!)
+	// - 6007: hot_alttab.exe (unfocused 3s ago -> softTrimWS 40% on TriggerManual, skipped on TriggerAuto!)
+	// - 6008: cooled_app.exe (in rebound cooldown -> trimmed on TriggerManual, skipped on TriggerAuto!)
+	kHot := ProcKey{PID: 6007, CreateTime: 100}
+	kCool := ProcKey{PID: 6008, CreateTime: 100}
+
+	reap.reboundMu.Lock()
+	reap.backoff[kCool] = backoffState{strikes: 1, until: time.Now().Add(15 * time.Minute)}
+	reap.reboundMu.Unlock()
+
+	gov.mu.Lock()
+	gov.recentUnfocused[kHot] = time.Now().Add(-3 * time.Second)
+	gov.mu.Unlock()
+
+	snap.queryForegroundPID = func() uint32 { return 0 }
+	snap.queryAudioPIDs = func(_, _ time.Duration) map[uint32]struct{} {
+		return map[uint32]struct{}{6002: {}}
+	}
+	snap.querySystemProcessBuf = func(buf []byte) ([]byte, error) {
+		raw, names := buildSynthSysProcBuf([]synthProcSpec{
+			{pid: 6001, sessionID: 1, createTime: 100, name: "chrome.exe", privWS: 120 << 20, ws: 120 << 20},
+			{pid: 6002, ppid: 6001, sessionID: 1, createTime: 101, name: "chrome.exe", privWS: 80 << 20, ws: 80 << 20},
+			{pid: 6003, ppid: 6001, sessionID: 1, createTime: 102, name: "chrome.exe", privWS: 200 << 20, ws: 200 << 20},
+			{pid: 6004, sessionID: 0, createTime: 100, name: "SearchIndexer.exe", privWS: 150 << 20, ws: 150 << 20},
+			{pid: 6005, sessionID: 0, createTime: 100, name: "csrss.exe", privWS: 64 << 20, ws: 64 << 20},
+			{pid: 6006, sessionID: 1, createTime: 100, name: "sandboxed.exe", privWS: 96 << 20, ws: 96 << 20},
+			{pid: 6007, sessionID: 1, createTime: 100, name: "hot_alttab.exe", privWS: 100 << 20, ws: 100 << 20},
+			{pid: 6008, sessionID: 1, createTime: 100, name: "cooled_app.exe", privWS: 100 << 20, ws: 100 << 20},
+		})
+		runtime.KeepAlive(names)
+		return raw, nil
+	}
+
+	led.procOps = &procPolicyOps{
+		openVerified:  func(pid uint32, ct int64) (uintptr, error) { return uintptr(pid), nil },
+		closeHandle:   func(h uintptr) {},
+		getMemPrio:    func(h uintptr) (uint32, error) { return winapi.MemoryPriorityNormal, nil },
+		setMemPrio:    func(h uintptr, prio uint32) error { return nil },
+		getPrioClass:  func(h uintptr) uint32 { return winapi.NormalPriorityClass },
+		setPrioClass:  func(h uintptr, prio uint32) error { return nil },
+		getIoPrio:     func(h uintptr) (uint32, error) { return winapi.IoPriorityNormal, nil },
+		setIoPrio:     func(h uintptr, ioPrio uint32) error { return nil },
+		getPowerThrot: func(h uintptr) (winapi.ProcessPowerThrottlingState, error) { return winapi.ProcessPowerThrottlingState{}, nil },
+		setPowerThrot: func(h uintptr, ctrl, state uint32) error { return nil },
+	}
+
+	var mu sync.Mutex
+	emptied := make(map[uint32]bool)
+	softTrimmed := make(map[uint32]uintptr)
+	var memListCmds []uint32
+	memQueryCall := 0
+
+	reap.winOps = &reaperWinAPIOps{
+		openVerified: func(pid uint32, ct int64) (uintptr, error) {
+			if pid == 6006 {
+				return 0, syscall.ERROR_ACCESS_DENIED
+			}
+			return uintptr(pid), nil
+		},
+		openQuota: func(pid uint32, ct int64) (uintptr, error) {
+			return uintptr(pid), nil
+		},
+		closeHandle: func(h uintptr) {},
+		emptyWS: func(h uintptr) error {
+			mu.Lock()
+			emptied[uint32(h)] = true
+			mu.Unlock()
+			return nil
+		},
+		softTrimWS: func(h uintptr, targetMaxBytes uintptr) error {
+			mu.Lock()
+			softTrimmed[uint32(h)] = targetMaxBytes
+			mu.Unlock()
+			return nil
+		},
+		getForegroundPID: func() uint32 { return 0 },
+		queryGlobalMem: func() (winapi.MemoryStatusEx, error) {
+			mu.Lock()
+			memQueryCall++
+			c := memQueryCall
+			mu.Unlock()
+			switch c {
+			case 1: // before
+				return winapi.MemoryStatusEx{MemoryLoad: 80, TotalPhys: 16 << 30, AvailPhys: 3200 << 20}, nil
+			case 2: // after stage 1
+				return winapi.MemoryStatusEx{MemoryLoad: 72, TotalPhys: 16 << 30, AvailPhys: 4480 << 20}, nil
+			default: // after stage 2 async modified+combine
+				return winapi.MemoryStatusEx{MemoryLoad: 64, TotalPhys: 16 << 30, AvailPhys: 5760 << 20}, nil
+			}
+		},
+		queryMemList: func() (winapi.SystemMemoryListInformation, error) {
+			return winapi.SystemMemoryListInformation{FreePageCount: 100000}, nil
+		},
+		execMemList: func(cmd uint32) error {
+			mu.Lock()
+			memListCmds = append(memListCmds, cmd)
+			mu.Unlock()
+			return nil
+		},
+		trimSysFileCache:  func() error { return nil },
+		flushModFileCache: func() (int, error) { return 0, nil },
+		flushRegCache:     func() error { return nil },
+		combinePages:      func() (uintptr, error) { return 16384, nil }, // 64 MB combined
+	}
+
+	// Execute Manual Quick Clean ON BATTERY to verify Stage 2 async still runs on explicit user click.
+	rep, err := reap.Reap(TriggerManual, true)
+	if err != nil || rep == nil {
+		t.Fatalf("TriggerManual on battery failed: rep=%+v err=%v", rep, err)
+	}
+	gov.recordReport(rep)
+	reap.WaitAsyncPostClean(2 * time.Second)
+
+	mu.Lock()
+	if emptied[6001] || emptied[6002] || softTrimmed[6001] > 0 || softTrimmed[6002] > 0 {
+		t.Fatalf("active browser audio tab (6002) and root broker (6001) must be exempt: emptied=%v soft=%v", emptied, softTrimmed)
+	}
+	if !emptied[6003] {
+		t.Fatalf("sibling idle browser tab (6003) should have been trimmed despite audio on 6002")
+	}
+	if !emptied[6004] {
+		t.Fatalf("non-critical Session 0 service SearchIndexer.exe (6004) should be safely WS-trimmed")
+	}
+	if emptied[6005] || softTrimmed[6005] > 0 {
+		t.Fatalf("critical Session 0 process csrss.exe (6005) must never be trimmed")
+	}
+	if !emptied[6006] {
+		t.Fatalf("sandboxed process (6006) should fall back to openQuota for WS trim")
+	}
+	if softTrimmed[6007] != (100<<20)*40/100 || emptied[6007] {
+		t.Fatalf("recently unfocused hot app (6007) should soft-trim to 40%% on manual quick clean: soft=%d emptied=%v", softTrimmed[6007], emptied[6007])
+	}
+	if !emptied[6008] {
+		t.Fatalf("manual quick clean must ignore auto-clean rebound cooldown on 6008")
+	}
+	sawModifiedFlush := false
+	for _, cmd := range memListCmds {
+		if cmd == winapi.MemoryFlushModifiedList {
+			sawModifiedFlush = true
+		}
+	}
+	mu.Unlock()
+
+	if !sawModifiedFlush {
+		t.Fatalf("Stage 2 async post-clean did not execute MemoryFlushModifiedList: cmds=%v", memListCmds)
+	}
+	if led.IsDyed(ProcKey{PID: 6004, CreateTime: 100}) || led.IsDyed(ProcKey{PID: 6006, CreateTime: 100}) {
+		t.Fatal("Session 0 safe-trim (6004) and quota-only fallback (6006) must NOT be EcoQoS-dyed")
+	}
+	finalRep := gov.LastReapReport()
+	if finalRep == nil || finalRep.MemLoadAfter != 64 || !finalRep.ModifiedFlushed || finalRep.CombinedMB < 63.9 {
+		t.Fatalf("Governor LastReapReport not updated by Stage 2 post-clean: %+v", finalRep)
+	}
+
+	// Verify TriggerAutoThreshold skips both cooled_app (6008) and recently-unfocused hot app (6007).
+	mu.Lock()
+	clear(emptied)
+	clear(softTrimmed)
+	mu.Unlock()
+	autoRep, err := reap.Reap(TriggerAutoThreshold, false)
+	if err != nil || autoRep == nil {
+		t.Fatalf("TriggerAutoThreshold failed: %v", err)
+	}
+	reap.WaitAsyncPostClean(2 * time.Second)
+	mu.Lock()
+	if emptied[6007] || softTrimmed[6007] > 0 {
+		t.Fatal("TriggerAutoThreshold must skip recently-unfocused (<30s) hot app 6007")
+	}
+	if emptied[6008] || softTrimmed[6008] > 0 {
+		t.Fatal("TriggerAutoThreshold must respect rebound cooldown on 6008")
+	}
+	mu.Unlock()
+
+	// Verify evaluateRebound requires genuine HardFaults (>= 256) rather than harmless soft faults (e.g. 5000).
+	kSoftOnly := ProcKey{PID: 6010, CreateTime: 100}
+	kHardStorm := ProcKey{PID: 6011, CreateTime: 100}
+	snap.querySystemProcessBuf = func(buf []byte) ([]byte, error) {
+		raw, names := buildSynthSysProcBuf([]synthProcSpec{
+			{pid: 6010, sessionID: 1, createTime: 100, name: "browser.exe", privWS: 90 << 20, pageFaults: 6000, hardFaults: 12},
+			{pid: 6011, sessionID: 1, createTime: 100, name: "db.exe", privWS: 90 << 20, pageFaults: 6000, hardFaults: 400},
+		})
+		runtime.KeepAlive(names)
+		return raw, nil
+	}
+	reap.evaluateRebound(map[ProcKey]reboundRecord{
+		kSoftOnly:  {preWS: 100 << 20, preFaults: 1000, preHardFaults: 10},
+		kHardStorm: {preWS: 100 << 20, preFaults: 1000, preHardFaults: 10},
+	})
+	if reap.IsInCooldown(kSoftOnly) {
+		t.Fatal("harmless soft faults (5000 soft, 2 hard) must NOT trigger rebound cooldown")
+	}
+	if !reap.IsInCooldown(kHardStorm) {
+		t.Fatal("real hard-fault storm (390 hard faults + 90% WS rebound) MUST trigger rebound cooldown")
+	}
+}
+
+func TestLedgerIOPriorityAndZeroLatencyForegroundRestore(t *testing.T) {
+	var mu sync.Mutex
+	ioByHandle := map[uintptr]uint32{
+		100: winapi.IoPriorityNormal,
+		200: winapi.IoPriorityVeryLow, // verifies original value 0 is preserved via HasIOPriority!
+	}
+	cpuByHandle := map[uintptr]uint32{
+		100: winapi.NormalPriorityClass,
+		200: winapi.NormalPriorityClass,
+	}
+
+	led := NewLedger()
+	led.procOps = &procPolicyOps{
+		openVerified:  func(pid uint32, ct int64) (uintptr, error) { return uintptr(pid), nil },
+		closeHandle:   func(h uintptr) {},
+		getMemPrio:    func(h uintptr) (uint32, error) { return winapi.MemoryPriorityNormal, nil },
+		setMemPrio:    func(h uintptr, prio uint32) error { return nil },
+		getPrioClass:  func(h uintptr) uint32 { mu.Lock(); defer mu.Unlock(); return cpuByHandle[h] },
+		setPrioClass:  func(h uintptr, prio uint32) error { mu.Lock(); cpuByHandle[h] = prio; mu.Unlock(); return nil },
+		getIoPrio:     func(h uintptr) (uint32, error) { mu.Lock(); defer mu.Unlock(); return ioByHandle[h], nil },
+		setIoPrio:     func(h uintptr, ioPrio uint32) error { mu.Lock(); ioByHandle[h] = ioPrio; mu.Unlock(); return nil },
+		getPowerThrot: func(h uintptr) (winapi.ProcessPowerThrottlingState, error) { return winapi.ProcessPowerThrottlingState{}, nil },
+		setPowerThrot: func(h uintptr, ctrl, state uint32) error { return nil },
+	}
+
+	k1 := ProcKey{PID: 100, CreateTime: 1}
+	k2 := ProcKey{PID: 200, CreateTime: 2}
+	if !led.ApplyBackgroundDye(k1) || !led.ApplyBackgroundDye(k2) {
+		t.Fatal("ApplyBackgroundDye failed")
+	}
+	mu.Lock()
+	if ioByHandle[100] != winapi.IoPriorityLow {
+		t.Fatalf("BelowNormal dye should set IoPriorityLow (1), got %d", ioByHandle[100])
+	}
+	if ioByHandle[200] != winapi.IoPriorityVeryLow {
+		t.Fatalf("originally VeryLow (0) process should stay 0, got %d", ioByHandle[200])
+	}
+	mu.Unlock()
+
+	// Switching to Strong (Idle) updates existing dyed processes to IoPriorityVeryLow.
+	led.SetEcoPriorityClass(config.EcoPriorityIdle)
+	led.ApplyEcoPriorityToExisting()
+	mu.Lock()
+	if ioByHandle[100] != winapi.IoPriorityVeryLow {
+		t.Fatalf("ApplyEcoPriorityToExisting(Idle) should set IoPriorityVeryLow (0), got %d", ioByHandle[100])
+	}
+	mu.Unlock()
+
+	// Zero-latency foreground restore must un-throttle PID 100 BEFORE snapshotter.Capture returns.
+	snap := NewSnapshotter()
+	captureSawRestored := false
+	snap.queryForegroundPID = func() uint32 { return 100 }
+	snap.querySystemProcessBuf = func(buf []byte) ([]byte, error) {
+		captureSawRestored = !led.IsDyed(k1)
+		raw, names := buildSynthSysProcBuf([]synthProcSpec{
+			{pid: 100, sessionID: 1, createTime: 1, name: "editor.exe", privWS: 64 << 20},
+		})
+		runtime.KeepAlive(names)
+		return raw, nil
+	}
+	reap := NewReaper(snap, led)
+	gov := NewGovernor(snap, led, reap, nil, config.Default(), nil)
+	gov.handleForegroundFocusEvent(100)
+
+	if !captureSawRestored {
+		t.Fatal("handleForegroundFocusEvent did not restore PID 100 BEFORE snapshotter.Capture")
+	}
+	mu.Lock()
+	if ioByHandle[100] != winapi.IoPriorityNormal {
+		t.Fatalf("foreground restore failed to restore IoPriorityNormal, got %d", ioByHandle[100])
+	}
+	mu.Unlock()
+
+	if led.RestoreByPID(200) != 1 {
+		t.Fatal("RestoreByPID(200) did not restore dyed entry")
+	}
+	mu.Lock()
+	if ioByHandle[200] != winapi.IoPriorityVeryLow {
+		t.Fatalf("RestoreByPID(200) failed to preserve original IoPriorityVeryLow (0), got %d", ioByHandle[200])
+	}
+	mu.Unlock()
+}
+
+func TestProBalanceDynamicRestraintAndAutoRelease(t *testing.T) {
+	snap := NewSnapshotter()
+	led := NewLedger()
+	led.procOps = &procPolicyOps{
+		openVerified:  func(pid uint32, ct int64) (uintptr, error) { return uintptr(pid), nil },
+		closeHandle:   func(h uintptr) {},
+		getMemPrio:    func(h uintptr) (uint32, error) { return winapi.MemoryPriorityNormal, nil },
+		setMemPrio:    func(h uintptr, prio uint32) error { return nil },
+		getPrioClass:  func(h uintptr) uint32 { return winapi.NormalPriorityClass },
+		setPrioClass:  func(h uintptr, prio uint32) error { return nil },
+		getIoPrio:     func(h uintptr) (uint32, error) { return winapi.IoPriorityNormal, nil },
+		setIoPrio:     func(h uintptr, ioPrio uint32) error { return nil },
+		getPowerThrot: func(h uintptr) (winapi.ProcessPowerThrottlingState, error) { return winapi.ProcessPowerThrottlingState{}, nil },
+		setPowerThrot: func(h uintptr, ctrl, state uint32) error { return nil },
+	}
+
+	cfg := config.Default()
+	cfg.ACBackgroundEco = false // ProBalance must STILL restrain spikes on AC even when static AC eco is off!
+	cfg.EnableProBalance = true
+	reap := NewReaper(snap, led)
+	gov := NewGovernor(snap, led, reap, nil, cfg, nil)
+	gov.mu.Lock()
+	gov.powerState.OnBattery = false
+	gov.powerState.BatterySaverOn = false
+	gov.mu.Unlock()
+
+	kFg := ProcKey{PID: 7001, CreateTime: 10}
+	kHog := ProcKey{PID: 7002, CreateTime: 10}
+	kIdle := ProcKey{PID: 7003, CreateTime: 10}
+
+	t0 := time.Now()
+	busySnap := &SystemSnapshot{
+		HasCPUSample:  true,
+		ForegroundPID: 7001,
+		AliveKeys:     map[ProcKey]struct{}{kFg: {}, kHog: {}, kIdle: {}},
+		Procs: map[uint32]*ProcEntry{
+			7001: {Key: kFg, Name: "game.exe", CPUPercent: 45, ExemptReason: ExemptForegroundTree},
+			7002: {Key: kHog, Name: "indexer.exe", CPUPercent: 22, ExemptReason: ExemptNone},
+			7003: {Key: kIdle, Name: "notepad.exe", CPUPercent: 1, ExemptReason: ExemptNone},
+		},
+	}
+
+	gov.runProBalanceTick(busySnap, t0)
+	if !led.IsDyed(kHog) {
+		t.Fatal("ProBalance should immediately restrain background CPU hog (22% at 68% total CPU)")
+	}
+	if led.IsDyed(kFg) || led.IsDyed(kIdle) {
+		t.Fatalf("ProBalance must not dye foreground (fg=%v) or idle (idle=%v) processes", led.IsDyed(kFg), led.IsDyed(kIdle))
+	}
+
+	// CPU settles below 6%: first tick marks quietSince, 7s later automatically restores since ACBackgroundEco=false.
+	calmSnap := &SystemSnapshot{
+		HasCPUSample:  true,
+		ForegroundPID: 7001,
+		AliveKeys:     map[ProcKey]struct{}{kFg: {}, kHog: {}, kIdle: {}},
+		Procs: map[uint32]*ProcEntry{
+			7001: {Key: kFg, Name: "game.exe", CPUPercent: 20, ExemptReason: ExemptForegroundTree},
+			7002: {Key: kHog, Name: "indexer.exe", CPUPercent: 2, ExemptReason: ExemptNone},
+			7003: {Key: kIdle, Name: "notepad.exe", CPUPercent: 1, ExemptReason: ExemptNone},
+		},
+	}
+	gov.runProBalanceTick(calmSnap, t0.Add(2*time.Second))
+	if !led.IsDyed(kHog) {
+		t.Fatal("ProBalance released too early before quiet hysteresis window elapsed")
+	}
+	gov.runProBalanceTick(calmSnap, t0.Add(9*time.Second))
+	if led.IsDyed(kHog) {
+		t.Fatal("ProBalance failed to auto-release background hog after CPU settled")
+	}
+}
+
+func TestExtGuardSmartTrimAvoidsZeroWipeAndGameTimerBoostRollback(t *testing.T) {
+	// 1. ExtGuard working_set drift uses targeted 90% hard-cap dip instead of 0 MB emptyWS wipeout.
+	ext := NewExtGuard(map[string]int{"browser.exe": 512})
+	var hardCaps []uintptr
+	emptyCalls := 0
+	ext.capOps = &capWinAPIOps{
+		openQuota:      func(pid uint32, ct int64) (uintptr, error) { return uintptr(pid), nil },
+		closeHandle:    func(h uintptr) {},
+		getWSQuota:     func(h uintptr) (uintptr, uintptr, uint32, error) { return 200 * 1024, 1400 * 1024, 0, nil },
+		hardCapWS:      func(h uintptr, maxBytes uintptr) error { hardCaps = append(hardCaps, maxBytes); return nil },
+		restoreWSQuota: func(h uintptr, origMin, origMax uintptr, origFlags uint32) error { return nil },
+		emptyWS:        func(h uintptr) error { emptyCalls++; return nil },
+		createJob:      func() (uintptr, error) { return 1, nil },
+		setJobMemLimit: func(hJob uintptr, maxBytes uintptr) error { return nil },
+		assignPIDToJob: func(hJob uintptr, pid uint32, ct int64) error { return nil },
+	}
+	k := ProcKey{PID: 8001, CreateTime: 50}
+	snap := &SystemSnapshot{
+		AliveKeys: map[ProcKey]struct{}{k: {}},
+		Procs: map[uint32]*ProcEntry{
+			8001: {Key: k, Name: "browser.exe", LowerName: "browser.exe", PrivateWSBytes: 700 << 20},
+		},
+	}
+	res := ext.EnforcePersistentCaps(snap)
+	if res.Trimmed != 1 || emptyCalls != 0 {
+		t.Fatalf("working_set smart trim should trim via 90%% hardCapWS dip without emptyWS: trimmed=%d emptyCalls=%d hardCaps=%v",
+			res.Trimmed, emptyCalls, hardCaps)
+	}
+	if len(hardCaps) < 3 || hardCaps[1] >= hardCaps[2] {
+		t.Fatalf("expected [cap, 90%% dip, re-arm cap] hardCapWS sequence, got %v", hardCaps)
+	}
+
+	// 2. Game Timer Boost activates strictly on AC fullscreen and rolls back on exit/DC/Stop.
+	snap2 := NewSnapshotter()
+	led2 := NewLedger()
+	reap2 := NewReaper(snap2, led2)
+	cfg := config.Default()
+	cfg.EnableGameTimerBoost = true
+	gov := NewGovernor(snap2, led2, reap2, nil, cfg, nil)
+
+	isFull := true
+	var setCalls []bool
+	gov.timerOps = &timerBoostOps{
+		isFullscreen: func() bool { return isFull },
+		setTimerRes: func(desired100ns uint32, set bool) (uint32, error) {
+			setCalls = append(setCalls, set)
+			return desired100ns, nil
+		},
+	}
+
+	gov.reconcileGameTimerBoost(false, false, false, true)
+	if len(setCalls) != 1 || !setCalls[0] {
+		t.Fatalf("expected timer boost enabled on AC fullscreen, calls=%v", setCalls)
+	}
+	// Switching to battery releases immediately.
+	gov.reconcileGameTimerBoost(true, false, false, true)
+	if len(setCalls) != 2 || setCalls[1] {
+		t.Fatalf("expected timer boost released on battery, calls=%v", setCalls)
+	}
+	// Re-enable on AC fullscreen, then verify Governor.Stop() guarantees release.
+	gov.reconcileGameTimerBoost(false, false, false, true)
+	gov.Stop()
+	if len(setCalls) != 4 || setCalls[3] {
+		t.Fatalf("expected Governor.Stop() to release active timer boost, calls=%v", setCalls)
 	}
 }

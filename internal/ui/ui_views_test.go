@@ -1333,3 +1333,115 @@ func TestAboutRepoStarAndUpdateCheckFlow(t *testing.T) {
 		t.Fatalf("diagnostics text missing license or repo URL:\n%s", diag)
 	}
 }
+
+func TestFlyoutOpenGraceAndOverflowCloseBounceGuards(t *testing.T) {
+	t0 := time.Now()
+	// Spurious WA_INACTIVE within 280ms of opening must be blocked.
+	if !shouldIgnoreFlyoutBlurDismiss(t0, t0.Add(120*time.Millisecond)) {
+		t.Fatal("expected blur dismiss within 280ms open grace to be ignored")
+	}
+	if shouldIgnoreFlyoutBlurDismiss(t0, t0.Add(320*time.Millisecond)) {
+		t.Fatal("expected blur dismiss after 280ms open grace to proceed")
+	}
+
+	// Overflow tray click: blur-hide followed by OnClick within 180ms must swallow reopen bounce.
+	if !shouldSwallowTrayReopenBounce(true, t0, t0.Add(80*time.Millisecond)) {
+		t.Fatal("expected close-bounce within 180ms after blur dismiss to be swallowed")
+	}
+	// Explicit manual hide (not blur) must NOT block reopening.
+	if shouldSwallowTrayReopenBounce(false, t0, t0.Add(80*time.Millisecond)) {
+		t.Fatal("manual hide should not swallow reopen")
+	}
+	// After 180ms, clicking tray icon again must reopen cleanly.
+	if shouldSwallowTrayReopenBounce(true, t0, t0.Add(220*time.Millisecond)) {
+		t.Fatal("click after 180ms should reopen flyout")
+	}
+}
+
+func TestAsyncDebouncedConfigCommitCoalescesRapidSliderEdits(t *testing.T) {
+	s := newTestShell(t, config.Default())
+	s.asyncConfigCommit = true
+
+	var saveCalls atomic.Int32
+	var lastSavedWarn atomic.Int32
+	doneCh := make(chan struct{}, 8)
+	s.configCommitHook = func(cfg config.Config) error {
+		saveCalls.Add(1)
+		lastSavedWarn.Store(int32(cfg.TrayWarnPct))
+		select {
+		case doneCh <- struct{}{}:
+		default:
+		}
+		return nil
+	}
+
+	// Simulate 10 rapid slider ticks over 10ms with 60ms debounce -> must coalesce into 1 background commit!
+	for v := 60; v <= 69; v++ {
+		s.cfg.TrayWarnPct = v
+		s.commitConfig(60*time.Millisecond, false, nil)
+		time.Sleep(time.Millisecond)
+	}
+
+	select {
+	case <-doneCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for coalesced async config commit")
+	}
+
+	if got := lastSavedWarn.Load(); got != 69 {
+		t.Fatalf("lastSavedWarn = %d, want final slider value 69", got)
+	}
+	if calls := saveCalls.Load(); calls > 2 {
+		t.Fatalf("rapid slider ticks were not coalesced: saveCalls = %d, want <= 2", calls)
+	}
+
+	// Pending debounced edit must flush synchronously on shutdown.
+	s.cfg.TrayWarnPct = 77
+	s.commitConfig(5*time.Second, false, nil)
+	s.flushPendingConfigCommit()
+	if got := lastSavedWarn.Load(); got != 77 {
+		t.Fatalf("flushPendingConfigCommit did not save final value 77, got %d", got)
+	}
+}
+
+func TestVirtualizedViewsVibrancyAndSmoothnessControlsRender(t *testing.T) {
+	cfg := config.Default()
+	cfg.UIVibrancyMode = config.UIVibrancySolid
+	cfg.EnableProBalance = true
+	cfg.EnableGameTimerBoost = true
+	s := newTestShell(t, cfg)
+
+	// CoreWhitelistItems returns cached slice with system core & dwm.exe near the top for virtualized List.
+	core1 := engine.CoreWhitelistItems()
+	core2 := engine.CoreWhitelistItems()
+	if len(core1) < 20 || len(core1) != len(core2) {
+		t.Fatalf("unexpected CoreWhitelistItems len: %d vs %d", len(core1), len(core2))
+	}
+	if core1[0].Category != "系统核心" {
+		t.Fatalf("expected 系统核心 first in CoreWhitelistItems, got %q (%s)", core1[0].Category, core1[0].Name)
+	}
+	if s.desiredWindowVibrancy() != "" || s.desiredFlyoutVibrancy() != "" {
+		t.Fatal("expected solid vibrancy mode to disable Mica/Acrylic")
+	}
+
+	// Settings tab renders all new smoothness and backdrop controls cleanly.
+	s.setActiveTab(4)
+	tt := newTestViewTester(s, 980, 1400)
+	if !tt.HasText("界面透明材质") || !tt.HasText("高性能纯色") || !tt.HasText("流畅优先") ||
+		!tt.HasText("动态抗卡顿守护 (ProBalance)") || !tt.HasText("全屏游戏高精度定时器") {
+		t.Fatal("settings tab missing new vibrancy or smoothness controls")
+	}
+
+	// Activity log view populates and reuses filtered cache across repeated frames at identical version.
+	s.gov.ActivityLog().Add(engine.ActivityEco, "抗卡顿守护测试条目", "详情")
+	s.setActiveTab(3)
+	logTT := newTestViewTester(s, 980, 640)
+	if !logTT.HasText("抗卡顿守护测试条目") {
+		t.Fatal("virtualized log tab did not render activity entry")
+	}
+	ver1 := s.logCacheVer
+	logTT.Frame()
+	if s.logCacheVer != ver1 || len(s.logCachedFiltered) != 1 {
+		t.Fatalf("log filtered cache not reused: ver=%d len=%d", s.logCacheVer, len(s.logCachedFiltered))
+	}
+}

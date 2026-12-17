@@ -960,3 +960,92 @@ func TestAdvapi32PrivilegeLookupAndValidation(t *testing.T) {
 		t.Fatalf("adjustPrivilege(SeProfileSingleProcessPrivilege) unexpected error: %v", err)
 	}
 }
+
+func TestProcessIOPriorityLiveRoundTrip(t *testing.T) {
+	hSelf, _, _ := procGetCurrentProcess.Call()
+	if hSelf == 0 {
+		t.Fatal("GetCurrentProcess returned 0")
+	}
+	orig, err := GetProcessIOPriority(hSelf)
+	if err != nil {
+		t.Fatalf("GetProcessIOPriority failed: %v", err)
+	}
+	defer func() {
+		_ = SetProcessIOPriority(hSelf, orig)
+	}()
+
+	if err := SetProcessIOPriority(hSelf, IoPriorityLow); err != nil {
+		t.Fatalf("SetProcessIOPriority(IoPriorityLow) failed: %v", err)
+	}
+	got, err := GetProcessIOPriority(hSelf)
+	if err != nil || got != IoPriorityLow {
+		t.Fatalf("after Set(Low), GetProcessIOPriority = (%d, %v), want (%d, nil)", got, err, IoPriorityLow)
+	}
+
+	if err := SetProcessIOPriority(hSelf, orig); err != nil {
+		t.Fatalf("SetProcessIOPriority(restore=%d) failed: %v", orig, err)
+	}
+	restored, err := GetProcessIOPriority(hSelf)
+	if err != nil || restored != orig {
+		t.Fatalf("after restore, GetProcessIOPriority = (%d, %v), want (%d, nil)", restored, err, orig)
+	}
+}
+
+func TestSoftTrimProcessWorkingSetRestoresQuotaAndPreservesHardCap(t *testing.T) {
+	hSelf, _, _ := procGetCurrentProcess.Call()
+	origMin, origMax, origFlags, err := GetProcessWorkingSetQuota(hSelf)
+	if err != nil {
+		t.Fatalf("GetProcessWorkingSetQuota failed: %v", err)
+	}
+	defer func() {
+		_ = RestoreProcessWorkingSetQuota(hSelf, origMin, origMax, origFlags)
+	}()
+
+	// 1. SoftTrim on uncapped process must immediately restore quota (never leave HARDWS_MAX_ENABLE armed).
+	if err := SoftTrimProcessWorkingSet(hSelf, 128<<20); err != nil {
+		t.Fatalf("SoftTrimProcessWorkingSet failed: %v", err)
+	}
+	_, _, afterFlags, err := GetProcessWorkingSetQuota(hSelf)
+	if err != nil {
+		t.Fatalf("GetProcessWorkingSetQuota after soft trim failed: %v", err)
+	}
+	if origFlags&QuotaLimitsHardWSMaxEnable == 0 && afterFlags&QuotaLimitsHardWSMaxEnable != 0 {
+		t.Fatalf("SoftTrimProcessWorkingSet leaked HARDWS_MAX_ENABLE: flags=0x%X", afterFlags)
+	}
+
+	// 2. SoftTrim on an already hard-capped process must preserve its hard cap limit.
+	const capBytes = uintptr(256) << 20
+	if err := HardCapProcessWorkingSet(hSelf, capBytes); err != nil {
+		t.Fatalf("HardCapProcessWorkingSet failed: %v", err)
+	}
+	if err := SoftTrimProcessWorkingSet(hSelf, 64<<20); err != nil {
+		t.Fatalf("SoftTrimProcessWorkingSet on hard-capped process failed: %v", err)
+	}
+	_, curMax, curFlags, err := GetProcessWorkingSetQuota(hSelf)
+	if err != nil {
+		t.Fatalf("GetProcessWorkingSetQuota after capped soft trim failed: %v", err)
+	}
+	if curMax != capBytes || curFlags&QuotaLimitsHardWSMaxEnable == 0 {
+		t.Fatalf("SoftTrimProcessWorkingSet clobbered existing hard cap: max=%d flags=0x%X", curMax, curFlags)
+	}
+}
+
+func TestTimerResolutionQueryAndSetRelease(t *testing.T) {
+	minRes, maxRes, curRes, err := QueryTimerResolution()
+	if err != nil {
+		t.Fatalf("QueryTimerResolution failed: %v", err)
+	}
+	if minRes == 0 || maxRes == 0 || curRes == 0 {
+		t.Fatalf("unexpected zero timer resolution values: min=%d max=%d cur=%d", minRes, maxRes, curRes)
+	}
+	actual, err := SetTimerResolution(10000, true)
+	if err != nil {
+		t.Fatalf("SetTimerResolution(10000, true) failed: %v", err)
+	}
+	if actual == 0 {
+		t.Fatal("SetTimerResolution returned 0 actual resolution")
+	}
+	if _, err := SetTimerResolution(10000, false); err != nil {
+		t.Fatalf("SetTimerResolution(10000, false) release failed: %v", err)
+	}
+}

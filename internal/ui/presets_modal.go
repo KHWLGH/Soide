@@ -618,15 +618,9 @@ func (s *Shell) renderPresetCenterModal(c *ui.Context) {
 	if dirty {
 		s.cfg.Normalize()
 		s.exclusionsEdit = s.cfg.ExclusionsCSV()
-		if !s.saveConfigOrToast() {
-			if s.pendingToast != "" {
-				c.Toast(s.pendingToast)
-				s.pendingToast = ""
-			}
-		} else if toastMsg != "" {
+		if s.commitConfig(0, false, func(msg string) { c.Toast(msg) }) && toastMsg != "" {
 			c.Toast(toastMsg)
 		}
-		s.gov.ApplyPolicy(s.cfg)
 		s.refreshRuleMatchCacheAsync()
 	}
 }

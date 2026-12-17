@@ -24,6 +24,12 @@ type runningProcCount struct {
 	IsCoreProtected bool
 }
 
+type ruleMatchSummary struct {
+	pidCount    int
+	totalWSMB   float64
+	sampleNames []string
+}
+
 func recommendedCapForRunning(p runningProcCount, capMode string) int {
 	if capMode == config.MemoryCapModeHardCommit {
 		base := math.Max(p.WSMB, p.MaxCommitMB)
@@ -107,36 +113,45 @@ func (s *Shell) applyRuleMatchCache(snap *engine.SystemSnapshot) {
 		return list[i].LowerName < list[j].LowerName
 	})
 	s.runningProcSummary = list
+	s.procSummaryVersion++
+	s.ruleMatchCache = nil
 }
 
-func (s *Shell) matchRunningWSMB(pattern string) float64 {
+func (s *Shell) matchRunningSummary(pattern string) ruleMatchSummary {
 	pat := strings.ToLower(strings.TrimSpace(pattern))
-	if pat == "" {
-		return 0
+	if pat == "" || len(s.runningProcSummary) == 0 {
+		return ruleMatchSummary{}
 	}
-	var total float64
+	// Version + slice length guard handles tests that populate runningProcSummary directly.
+	cacheVer := s.procSummaryVersion*1000003 + uint64(len(s.runningProcSummary))
+	if s.ruleMatchCache == nil || s.ruleMatchCacheVer != cacheVer {
+		s.ruleMatchCache = make(map[string]ruleMatchSummary, 64)
+		s.ruleMatchCacheVer = cacheVer
+	}
+	if cached, ok := s.ruleMatchCache[pat]; ok {
+		return cached
+	}
+	var sum ruleMatchSummary
 	for _, item := range s.runningProcSummary {
 		if config.MatchProcessPattern(pat, item.LowerName) {
-			total += item.WSMB
-		}
-	}
-	return total
-}
-
-func (s *Shell) matchRunningCount(pattern string) (pidCount int, sampleNames []string) {
-	pat := strings.ToLower(strings.TrimSpace(pattern))
-	if pat == "" {
-		return 0, nil
-	}
-	for _, item := range s.runningProcSummary {
-		if config.MatchProcessPattern(pat, item.LowerName) {
-			pidCount += item.Count
-			if len(sampleNames) < 3 {
-				sampleNames = append(sampleNames, item.Name)
+			sum.pidCount += item.Count
+			sum.totalWSMB += item.WSMB
+			if len(sum.sampleNames) < 3 {
+				sum.sampleNames = append(sum.sampleNames, item.Name)
 			}
 		}
 	}
-	return pidCount, sampleNames
+	s.ruleMatchCache[pat] = sum
+	return sum
+}
+
+func (s *Shell) matchRunningWSMB(pattern string) float64 {
+	return s.matchRunningSummary(pattern).totalWSMB
+}
+
+func (s *Shell) matchRunningCount(pattern string) (pidCount int, sampleNames []string) {
+	sum := s.matchRunningSummary(pattern)
+	return sum.pidCount, sum.sampleNames
 }
 
 func (s *Shell) renderRulesTab(c *ui.Context) {
@@ -404,86 +419,94 @@ func (s *Shell) renderProcessRuleListPane(c *ui.Context, isBlacklist bool) {
 				}
 			})
 		} else {
-			ui.Scroll(c).Grow(1).MinHeight(0).FillWidth().Children(func() {
-				ui.Column(c).FillWidth().Children(func() {
-					for pos, idx := range visibleIndices {
-						if pos > 0 {
-							ui.Divider(c)
-						}
-						r := &(*rules)[idx]
-						rPat := r.Pattern
-						rNote := r.Note
-						rIdx := idx
-						hits, sampleNames := s.matchRunningCount(rPat)
-
-						rowBg := ui.Transparent
-						if s.ruleEditIndex == rIdx {
-							rowBg = t.Accent.Alpha(0.08)
-						}
-
-						ui.Row(c).Padding(8, 14).Background(rowBg).AlignItems(ui.Center).Gap(10).Children(func() {
-							ui.Box(c).Width(42).Shrink(0).Children(func() {
-								if ui.Switch(c, &r.Enabled).Label(rPat).Changed() {
-									dirty = true
-								}
-							})
-
-							ui.Column(c).Grow(1).MinWidth(140).Gap(2).Children(func() {
-								ui.Row(c).AlignItems(ui.Center).Gap(6).Children(func() {
-									nameCol := t.Text
-									if !r.Enabled {
-										nameCol = t.TextMuted
-									}
-									ui.Text(c, rPat).FontSize(12.5).FontWeight(600).TextColor(nameCol).SingleLine()
-									if config.IsWildcardPattern(rPat) {
-										statusPill(c, nil, "通配符", tone)
-									}
-								})
-								if rNote != "" {
-									ui.Text(c, rNote).FontSize(11).TextColor(t.TextMuted).SingleLine()
-								}
-							})
-
-							ui.Row(c).Width(104).Shrink(0).AlignItems(ui.Center).Children(func() {
-								if !r.Enabled {
-									statusPill(c, nil, "已停用", t.TextMuted)
-								} else if hits > 0 {
-									tip := strings.Join(sampleNames, ", ")
-									pill := ui.Row(c).Tooltip("当前命中: " + tip)
-									pill.Children(func() {
-										statusPill(c, icoCheck, fmt.Sprintf("命中 %d", hits), t.Success)
-									})
-								} else {
-									ui.Text(c, "未运行").FontSize(11.5).TextColor(t.TextMuted).SingleLine()
-								}
-							})
-
-							ui.Row(c).Width(178).Shrink(0).AlignItems(ui.Center).Gap(5).Children(func() {
-								swapTip := "移至黑名单"
-								if isBlacklist {
-									swapTip = "移至白名单"
-								}
-								if iconLabelButton(c, icoArrowLeftRight, "互转", false).
-									Padding(3, 7).Tooltip(swapTip).Clicked() {
-									movePattern = rPat
-									moveNote = rNote
-								}
-								if iconLabelButton(c, icoEdit, "编辑", false).
-									Padding(3, 7).Tooltip("编辑规则表达式或备注").Clicked() {
-									s.ruleEditIndex = rIdx
-									s.rulePatternInput = rPat
-									s.ruleNoteInput = rNote
-									s.ruleClearConfirm = false
-								}
-								if iconLabelButton(c, icoTrash, "", false).
-									Padding(3, 7).Tooltip("删除该规则").Clicked() {
-									removePattern = rPat
-								}
-							})
-						})
+			s.ruleListState.Key = func(pos int) any {
+				if pos >= 0 && pos < len(visibleIndices) {
+					idx := visibleIndices[pos]
+					if idx >= 0 && idx < len(*rules) {
+						return (*rules)[idx].Pattern
 					}
+				}
+				return pos
+			}
+			ui.List(c, &s.ruleListState, len(visibleIndices), func(pos int) {
+				idx := visibleIndices[pos]
+				r := &(*rules)[idx]
+				rPat := r.Pattern
+				rNote := r.Note
+				rIdx := idx
+				hits, sampleNames := s.matchRunningCount(rPat)
+
+				rowBg := ui.Transparent
+				if s.ruleEditIndex == rIdx {
+					rowBg = t.Accent.Alpha(0.08)
+				}
+
+				ui.Column(c).FillWidth().Children(func() {
+					if pos > 0 {
+						ui.Divider(c)
+					}
+					ui.Row(c).Padding(8, 14).Background(rowBg).AlignItems(ui.Center).Gap(10).Children(func() {
+						ui.Box(c).Width(42).Shrink(0).Children(func() {
+							if ui.Switch(c, &r.Enabled).Label(rPat).Changed() {
+								dirty = true
+							}
+						})
+
+						ui.Column(c).Grow(1).MinWidth(140).Gap(2).Children(func() {
+							ui.Row(c).AlignItems(ui.Center).Gap(6).Children(func() {
+								nameCol := t.Text
+								if !r.Enabled {
+									nameCol = t.TextMuted
+								}
+								ui.Text(c, rPat).FontSize(12.5).FontWeight(600).TextColor(nameCol).SingleLine()
+								if config.IsWildcardPattern(rPat) {
+									statusPill(c, nil, "通配符", tone)
+								}
+							})
+							if rNote != "" {
+								ui.Text(c, rNote).FontSize(11).TextColor(t.TextMuted).SingleLine()
+							}
+						})
+
+						ui.Row(c).Width(104).Shrink(0).AlignItems(ui.Center).Children(func() {
+							if !r.Enabled {
+								statusPill(c, nil, "已停用", t.TextMuted)
+							} else if hits > 0 {
+								tip := strings.Join(sampleNames, ", ")
+								pill := ui.Row(c).Tooltip("当前命中: " + tip)
+								pill.Children(func() {
+									statusPill(c, icoCheck, fmt.Sprintf("命中 %d", hits), t.Success)
+								})
+							} else {
+								ui.Text(c, "未运行").FontSize(11.5).TextColor(t.TextMuted).SingleLine()
+							}
+						})
+
+						ui.Row(c).Width(178).Shrink(0).AlignItems(ui.Center).Gap(5).Children(func() {
+							swapTip := "移至黑名单"
+							if isBlacklist {
+								swapTip = "移至白名单"
+							}
+							if iconLabelButton(c, icoArrowLeftRight, "互转", false).
+								Padding(3, 7).Tooltip(swapTip).Clicked() {
+								movePattern = rPat
+								moveNote = rNote
+							}
+							if iconLabelButton(c, icoEdit, "编辑", false).
+								Padding(3, 7).Tooltip("编辑规则表达式或备注").Clicked() {
+								s.ruleEditIndex = rIdx
+								s.rulePatternInput = rPat
+								s.ruleNoteInput = rNote
+								s.ruleClearConfirm = false
+							}
+							if iconLabelButton(c, icoTrash, "", false).
+								Padding(3, 7).Tooltip("删除该规则").Clicked() {
+								removePattern = rPat
+							}
+						})
+					})
 				})
-			})
+			}).Grow(1).MinHeight(0).FillWidth()
 		}
 	})
 
@@ -544,28 +567,39 @@ func (s *Shell) renderProcessRuleListPane(c *ui.Context, isBlacklist bool) {
 			ui.SearchField(c, &s.rulePickerQuery).Placeholder("输入进程名筛选...").Label("筛选运行进程").FillWidth()
 
 			pq := strings.ToLower(strings.TrimSpace(s.rulePickerQuery))
+			existingSet := make(map[string]bool, len(*rules))
+			for _, r := range *rules {
+				existingSet[r.Pattern] = true
+			}
+			pickerProcs := make([]runningProcCount, 0, len(s.runningProcSummary))
+			for _, proc := range s.runningProcSummary {
+				if pq != "" && !strings.Contains(proc.LowerName, pq) {
+					continue
+				}
+				pickerProcs = append(pickerProcs, proc)
+			}
+			s.rulePickerListState.Key = func(i int) any {
+				if i >= 0 && i < len(pickerProcs) {
+					return pickerProcs[i].LowerName
+				}
+				return i
+			}
 			ui.Column(c).Height(310).FillWidth().Radius(8).Border(1, t.Border).Background(subtleSurfaceBg(t)).Children(func() {
-				ui.Scroll(c).Grow(1).FillWidth().Children(func() {
-					ui.Column(c).FillWidth().Children(func() {
-						shown := 0
-						for _, proc := range s.runningProcSummary {
-							if pq != "" && !strings.Contains(proc.LowerName, pq) {
-								continue
-							}
-							if shown > 0 {
+				if len(pickerProcs) == 0 {
+					ui.Column(c).Grow(1).FillWidth().Padding(32).Center().Children(func() {
+						ui.Text(c, "没有匹配的运行中进程").FontSize(12.5).TextColor(t.TextMuted)
+					})
+				} else {
+					ui.List(c, &s.rulePickerListState, len(pickerProcs), func(i int) {
+						proc := pickerProcs[i]
+						pName := proc.LowerName
+						dispName := proc.Name
+						pCnt := proc.Count
+						pMB := proc.WSMB
+						alreadyIn := existingSet[pName]
+						ui.Column(c).FillWidth().Children(func() {
+							if i > 0 {
 								ui.Divider(c)
-							}
-							shown++
-							pName := proc.LowerName
-							dispName := proc.Name
-							pCnt := proc.Count
-							pMB := proc.WSMB
-							alreadyIn := false
-							for _, r := range *rules {
-								if r.Pattern == pName {
-									alreadyIn = true
-									break
-								}
 							}
 							ui.Row(c).Padding(8, 12).AlignItems(ui.Center).Gap(8).Children(func() {
 								ui.Icon(c, icoCpu).Size(14, 14).TextColor(t.TextMuted)
@@ -588,14 +622,9 @@ func (s *Shell) renderProcessRuleListPane(c *ui.Context, isBlacklist bool) {
 									}
 								}
 							})
-						}
-						if shown == 0 {
-							ui.Column(c).FillWidth().Padding(32).Center().Children(func() {
-								ui.Text(c, "没有匹配的运行中进程").FontSize(12.5).TextColor(t.TextMuted)
-							})
-						}
-					})
-				})
+						})
+					}).Grow(1).MinHeight(0).FillWidth()
+				}
 			})
 
 			ui.Row(c).AlignItems(ui.Center).Children(func() {
@@ -634,15 +663,9 @@ func (s *Shell) renderProcessRuleListPane(c *ui.Context, isBlacklist bool) {
 	if dirty {
 		s.cfg.Normalize()
 		s.exclusionsEdit = s.cfg.ExclusionsCSV()
-		if !s.saveConfigOrToast() {
-			if s.pendingToast != "" {
-				c.Toast(s.pendingToast)
-				s.pendingToast = ""
-			}
-		} else if toastMsg != "" {
+		if s.commitConfig(0, false, func(msg string) { c.Toast(msg) }) && toastMsg != "" {
 			c.Toast(toastMsg)
 		}
-		s.gov.ApplyPolicy(s.cfg)
 		s.refreshRuleMatchCacheAsync()
 	} else if toastMsg != "" {
 		c.Toast(toastMsg)
@@ -846,105 +869,116 @@ func (s *Shell) renderMemoryCapsRulePane(c *ui.Context) {
 	})
 
 	q := strings.ToLower(strings.TrimSpace(s.ruleSearch))
+	visibleCaps := make([]engine.SavedCapRule, 0, len(savedCaps))
+	for _, rule := range savedCaps {
+		if q != "" && !strings.Contains(rule.ProcName, q) {
+			continue
+		}
+		visibleCaps = append(visibleCaps, rule)
+	}
 	var removeName string
 
 	ui.Column(c).Grow(1).MinHeight(0).Radius(10).Background(cardBg(t)).Border(1, t.Border).Children(func() {
-		if len(savedCaps) == 0 {
+		if len(visibleCaps) == 0 {
 			ui.Column(c).Grow(1).FillWidth().Center().Gap(8).Padding(24).Children(func() {
 				ui.Icon(c, icoLock).Size(28, 28).TextColor(t.TextMuted.Alpha(0.6))
-				ui.Text(c, "暂未配置进程内存限额").FontSize(13.5).FontWeight(600)
-				ui.Text(c, "点击上方「选择运行进程」挑选软件即可立即控载物理内存，也可在「进程」页右键设置").FontSize(12).TextColor(t.TextMuted)
+				if len(savedCaps) == 0 {
+					ui.Text(c, "暂未配置进程内存限额").FontSize(13.5).FontWeight(600)
+					ui.Text(c, "点击上方「选择运行进程」挑选软件即可立即控载物理内存，也可在「进程」页右键设置").FontSize(12).TextColor(t.TextMuted)
+				} else {
+					ui.Text(c, "没有符合筛选条件的限额规则").FontSize(13).TextColor(t.TextMuted)
+				}
 			})
 		} else {
-			ui.Scroll(c).Grow(1).MinHeight(0).FillWidth().Children(func() {
-				ui.Column(c).FillWidth().Children(func() {
-					first := true
-					for _, rule := range savedCaps {
-						if q != "" && !strings.Contains(rule.ProcName, q) {
-							continue
-						}
-						if !first {
-							ui.Divider(c)
-						}
-						first = false
-						rName := rule.ProcName
-						rMB := rule.CapMB
-						st := s.extGuard.RuleStatus(rName)
-						hits := st.MatchedCount
-						liveWSMB := st.TotalWSMB
-						if hits == 0 {
-							hits, _ = s.matchRunningCount(rName)
-							if liveWSMB <= 0 {
-								liveWSMB = s.matchRunningWSMB(rName)
-							}
-						}
+			s.capListState.Key = func(i int) any {
+				if i >= 0 && i < len(visibleCaps) {
+					return visibleCaps[i].ProcName
+				}
+				return i
+			}
+			ui.List(c, &s.capListState, len(visibleCaps), func(i int) {
+				rule := visibleCaps[i]
+				rName := rule.ProcName
+				rMB := rule.CapMB
+				st := s.extGuard.RuleStatus(rName)
+				hits := st.MatchedCount
+				liveWSMB := st.TotalWSMB
+				if hits == 0 {
+					hits, _ = s.matchRunningCount(rName)
+					if liveWSMB <= 0 {
+						liveWSMB = s.matchRunningWSMB(rName)
+					}
+				}
 
-						ui.Row(c).Padding(9, 14).AlignItems(ui.Center).Gap(10).Children(func() {
-							ui.Icon(c, icoLock).Size(14, 14).TextColor(t.Warning)
-							ui.Column(c).Grow(1).MinWidth(0).Gap(2).Children(func() {
-								ui.Row(c).AlignItems(ui.Center).Gap(6).Children(func() {
-									ui.Text(c, rName).FontSize(12.5).FontWeight(600).SingleLine()
-									if config.IsWildcardPattern(rName) {
-										statusPill(c, nil, "通配符", t.Accent)
-									}
-								})
-								if hits > 0 {
-									usageCol := t.TextMuted
-									if liveWSMB > float64(rMB)*1.05 {
-										usageCol = t.Warning
-									}
-									subText := fmt.Sprintf("当前占用 %.0f MB（共 %d 个实例）", liveWSMB, hits)
-									if st.TrimCount > 0 {
-										subText = fmt.Sprintf("当前占用 %.0f MB（共 %d 个实例，已超标压回 %d 次）", liveWSMB, hits, st.TrimCount)
-									}
-									ui.Text(c, subText).FontSize(11).TextColor(usageCol).SingleLine()
+				ui.Column(c).FillWidth().Children(func() {
+					if i > 0 {
+						ui.Divider(c)
+					}
+					ui.Row(c).Padding(9, 14).AlignItems(ui.Center).Gap(10).Children(func() {
+						ui.Icon(c, icoLock).Size(14, 14).TextColor(t.Warning)
+						ui.Column(c).Grow(1).MinWidth(0).Gap(2).Children(func() {
+							ui.Row(c).AlignItems(ui.Center).Gap(6).Children(func() {
+								ui.Text(c, rName).FontSize(12.5).FontWeight(600).SingleLine()
+								if config.IsWildcardPattern(rName) {
+									statusPill(c, nil, "通配符", t.Accent)
 								}
 							})
-
-							if st.ActiveCount > 0 && st.FailedCount == 0 {
-								statusPill(c, icoCheck, fmt.Sprintf("已控载 %d 实例", st.ActiveCount), t.Success)
-							} else if st.ActiveCount > 0 && st.FailedCount > 0 {
-								ui.Box(c).Tooltip(st.LastError).Children(func() {
-									statusPill(c, icoAlert, fmt.Sprintf("控载 %d/%d", st.ActiveCount, st.ActiveCount+st.FailedCount), t.Warning)
-								})
-							} else if st.FailedCount > 0 {
-								ui.Box(c).Tooltip(st.LastError).Children(func() {
-									statusPill(c, icoAlert, "权限受限", t.Danger)
-								})
-							} else if hits > 0 {
-								statusPill(c, icoClock, fmt.Sprintf("匹配 %d 实例", hits), t.TextMuted)
-							} else {
-								ui.Text(c, "等待进程启动").FontSize(11.5).TextColor(t.TextMuted).SingleLine()
-							}
-
-							ui.PopoverMenuButton(c, fmt.Sprintf("≤ %d MB", rMB), func(m *ui.Menu) {
-								for _, mb := range []int{128, 256, 512, 1024, 1536, 2048, 4096, 8192} {
-									v := mb
-									lbl := fmt.Sprintf("%d MB", v)
-									if v >= 1024 && v%1024 == 0 {
-										lbl = fmt.Sprintf("%d GB", v/1024)
-									}
-									if m.Item(lbl).Radio(rMB == v).Chosen() {
-										if s.cfg.ProcessMemoryCapsMB == nil {
-											s.cfg.ProcessMemoryCapsMB = make(map[string]int)
-										}
-										s.cfg.ProcessMemoryCapsMB[rName] = v
-										dirty = true
-										toastMsg = fmt.Sprintf("已将 %s 限额调整为 %d MB", rName, v)
-									}
+							if hits > 0 {
+								usageCol := t.TextMuted
+								if liveWSMB > float64(rMB)*1.05 {
+									usageCol = t.Warning
 								}
-							}, ui.PopoverMenuButtonOptions{
-								At:   ui.AnchorBottomEnd,
-								Self: ui.AnchorTopEnd,
-							}).Padding(3, 8)
-
-							if iconLabelButton(c, icoTrash, "移除", false).Padding(3, 9).Clicked() {
-								removeName = rName
+								subText := fmt.Sprintf("当前占用 %.0f MB（共 %d 个实例）", liveWSMB, hits)
+								if st.TrimCount > 0 {
+									subText = fmt.Sprintf("当前占用 %.0f MB（共 %d 个实例，已超标压回 %d 次）", liveWSMB, hits, st.TrimCount)
+								}
+								ui.Text(c, subText).FontSize(11).TextColor(usageCol).SingleLine()
 							}
 						})
-					}
+
+						if st.ActiveCount > 0 && st.FailedCount == 0 {
+							statusPill(c, icoCheck, fmt.Sprintf("已控载 %d 实例", st.ActiveCount), t.Success)
+						} else if st.ActiveCount > 0 && st.FailedCount > 0 {
+							ui.Box(c).Tooltip(st.LastError).Children(func() {
+								statusPill(c, icoAlert, fmt.Sprintf("控载 %d/%d", st.ActiveCount, st.ActiveCount+st.FailedCount), t.Warning)
+							})
+						} else if st.FailedCount > 0 {
+							ui.Box(c).Tooltip(st.LastError).Children(func() {
+								statusPill(c, icoAlert, "权限受限", t.Danger)
+							})
+						} else if hits > 0 {
+							statusPill(c, icoClock, fmt.Sprintf("匹配 %d 实例", hits), t.TextMuted)
+						} else {
+							ui.Text(c, "等待进程启动").FontSize(11.5).TextColor(t.TextMuted).SingleLine()
+						}
+
+						ui.PopoverMenuButton(c, fmt.Sprintf("≤ %d MB", rMB), func(m *ui.Menu) {
+							for _, mb := range []int{128, 256, 512, 1024, 1536, 2048, 4096, 8192} {
+								v := mb
+								lbl := fmt.Sprintf("%d MB", v)
+								if v >= 1024 && v%1024 == 0 {
+									lbl = fmt.Sprintf("%d GB", v/1024)
+								}
+								if m.Item(lbl).Radio(rMB == v).Chosen() {
+									if s.cfg.ProcessMemoryCapsMB == nil {
+										s.cfg.ProcessMemoryCapsMB = make(map[string]int)
+									}
+									s.cfg.ProcessMemoryCapsMB[rName] = v
+									dirty = true
+									toastMsg = fmt.Sprintf("已将 %s 限额调整为 %d MB", rName, v)
+								}
+							}
+						}, ui.PopoverMenuButtonOptions{
+							At:   ui.AnchorBottomEnd,
+							Self: ui.AnchorTopEnd,
+						}).Padding(3, 8)
+
+						if iconLabelButton(c, icoTrash, "移除", false).Padding(3, 9).Clicked() {
+							removeName = rName
+						}
+					})
 				})
-			})
+			}).Grow(1).MinHeight(0).FillWidth()
 		}
 	})
 
@@ -981,17 +1015,27 @@ func (s *Shell) renderMemoryCapsRulePane(c *ui.Context) {
 				return candidates[i].MaxCommitMB > candidates[j].MaxCommitMB
 			})
 
+			s.capPickerListState.Key = func(i int) any {
+				if i >= 0 && i < len(candidates) {
+					return candidates[i].LowerName
+				}
+				return i
+			}
 			ui.Column(c).Height(320).FillWidth().Radius(8).Border(1, t.Border).Background(subtleSurfaceBg(t)).Children(func() {
-				ui.Scroll(c).Grow(1).FillWidth().Children(func() {
-					ui.Column(c).FillWidth().Children(func() {
-						for i, proc := range candidates {
+				if len(candidates) == 0 {
+					ui.Column(c).Grow(1).FillWidth().Padding(32).Center().Children(func() {
+						ui.Text(c, "没有可限额的运行中用户进程").FontSize(12.5).TextColor(t.TextMuted)
+					})
+				} else {
+					ui.List(c, &s.capPickerListState, len(candidates), func(i int) {
+						p := candidates[i]
+						recMB := recommendedCapForRunning(p, s.cfg.MemoryCapMode)
+						existingCap := s.cfg.ProcessMemoryCapsMB[p.LowerName]
+
+						ui.Column(c).FillWidth().Children(func() {
 							if i > 0 {
 								ui.Divider(c)
 							}
-							p := proc
-							recMB := recommendedCapForRunning(p, s.cfg.MemoryCapMode)
-							existingCap := s.cfg.ProcessMemoryCapsMB[p.LowerName]
-
 							ui.Row(c).Padding(8, 12).AlignItems(ui.Center).Gap(8).Children(func() {
 								ui.Icon(c, icoCpu).Size(14, 14).TextColor(t.TextMuted)
 								ui.Column(c).Grow(1).MinWidth(0).Gap(1).Children(func() {
@@ -1025,14 +1069,9 @@ func (s *Shell) renderMemoryCapsRulePane(c *ui.Context) {
 									s.capPickerModal = false
 								}
 							})
-						}
-						if len(candidates) == 0 {
-							ui.Column(c).FillWidth().Padding(32).Center().Children(func() {
-								ui.Text(c, "没有可限额的运行中用户进程").FontSize(12.5).TextColor(t.TextMuted)
-							})
-						}
-					})
-				})
+						})
+					}).Grow(1).MinHeight(0).FillWidth()
+				}
 			})
 
 			pickerFoot := "物理控载模式下推荐值约为当前物理占用的 75%，如需指定数值可点「自定义」"
@@ -1050,23 +1089,21 @@ func (s *Shell) renderMemoryCapsRulePane(c *ui.Context) {
 	})
 
 	if removeName != "" {
-		s.extGuard.LiftCapsByName(removeName)
+		if s.asyncConfigCommit {
+			rn := removeName
+			go s.extGuard.LiftCapsByName(rn)
+		} else {
+			s.extGuard.LiftCapsByName(removeName)
+		}
 		delete(s.cfg.ProcessMemoryCapsMB, removeName)
 		dirty = true
 		toastMsg = fmt.Sprintf("已移除 %s 的内存限额并恢复原工作集配额", removeName)
 	}
 
 	if dirty {
-		s.cfg.Normalize()
-		if !s.saveConfigOrToast() {
-			if s.pendingToast != "" {
-				c.Toast(s.pendingToast)
-				s.pendingToast = ""
-			}
-		} else if toastMsg != "" {
+		if s.commitConfig(0, false, func(msg string) { c.Toast(msg) }) && toastMsg != "" {
 			c.Toast(toastMsg)
 		}
-		s.gov.ApplyPolicy(s.cfg)
 		s.refreshRuleMatchCacheAsync()
 		s.cappedCount = s.extGuard.ActiveCapCount()
 	} else if toastMsg != "" {
@@ -1100,25 +1137,41 @@ func (s *Shell) renderCoreWhitelistPane(c *ui.Context, items []engine.CoreWhitel
 		}
 	})
 
+	visibleCore := items
+	if q != "" {
+		filteredCore := make([]engine.CoreWhitelistItem, 0, len(items))
+		for _, item := range items {
+			if strings.Contains(item.Name, q) || strings.Contains(strings.ToLower(item.Category), q) {
+				filteredCore = append(filteredCore, item)
+			}
+		}
+		visibleCore = filteredCore
+	}
+	s.coreListState.Key = func(i int) any {
+		if i >= 0 && i < len(visibleCore) {
+			return visibleCore[i].Name
+		}
+		return i
+	}
+
 	ui.Column(c).Grow(1).MinHeight(0).Radius(10).Background(cardBg(t)).Border(1, t.Border).Children(func() {
-		ui.Scroll(c).Grow(1).MinHeight(0).FillWidth().Children(func() {
-			ui.Column(c).FillWidth().Children(func() {
-				first := true
-				for _, item := range items {
-					if q != "" && !strings.Contains(item.Name, q) && !strings.Contains(strings.ToLower(item.Category), q) {
-						continue
-					}
-					if !first {
+		if len(visibleCore) == 0 {
+			ui.Column(c).Grow(1).FillWidth().Center().Padding(24).Children(func() {
+				ui.Text(c, "没有符合筛选条件的内置保护项").FontSize(13).TextColor(t.TextMuted)
+			})
+		} else {
+			ui.List(c, &s.coreListState, len(visibleCore), func(i int) {
+				item := visibleCore[i]
+				name := item.Name
+				cat := item.Category
+				isKernelLocked := cat == "系统核心" || name == "dwm.exe" || name == "explorer.exe" || name == "audiodg.exe"
+				enabled := !disabledSet[name]
+				hits, _ := s.matchRunningCount(name)
+
+				ui.Column(c).FillWidth().Children(func() {
+					if i > 0 {
 						ui.Divider(c)
 					}
-					first = false
-
-					name := item.Name
-					cat := item.Category
-					isKernelLocked := cat == "系统核心" || name == "dwm.exe" || name == "explorer.exe" || name == "audiodg.exe"
-					enabled := !disabledSet[name]
-					hits, _ := s.matchRunningCount(name)
-
 					ui.Row(c).Padding(7, 14).AlignItems(ui.Center).Gap(10).Children(func() {
 						ui.Text(c, name).FontSize(12.5).FontWeight(500).Grow(1).SingleLine()
 						statusPill(c, nil, cat, t.TextMuted)
@@ -1150,21 +1203,14 @@ func (s *Shell) renderCoreWhitelistPane(c *ui.Context, items []engine.CoreWhitel
 							})
 						}
 					})
-				}
-			})
-		})
+				})
+			}).Grow(1).MinHeight(0).FillWidth()
+		}
 	})
 
 	if dirty {
-		s.cfg.Normalize()
-		if !s.saveConfigOrToast() {
-			if s.pendingToast != "" {
-				c.Toast(s.pendingToast)
-				s.pendingToast = ""
-			}
-		} else if toastMsg != "" {
+		if s.commitConfig(0, false, func(msg string) { c.Toast(msg) }) && toastMsg != "" {
 			c.Toast(toastMsg)
 		}
-		s.gov.ApplyPolicy(s.cfg)
 	}
 }

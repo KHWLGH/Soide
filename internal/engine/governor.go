@@ -18,14 +18,36 @@ import (
 )
 
 const (
-	displayOffHibernateDelay = 30 * time.Second
-	autoLowMemCooldown       = 3 * time.Minute
-	acMaintenanceInterval    = 10 * time.Second
-	dcMaintenanceInterval    = 20 * time.Second
-	acCapEnforceInterval     = 4 * time.Second
-	dcCapEnforceInterval     = 8 * time.Second
-	winEpochDiff100ns        = int64(116444736000000000)
+	displayOffHibernateDelay  = 30 * time.Second
+	autoLowMemCooldown        = 3 * time.Minute
+	acMaintenanceInterval     = 10 * time.Second
+	dcMaintenanceInterval     = 20 * time.Second
+	acCapEnforceInterval      = 4 * time.Second
+	dcCapEnforceInterval      = 8 * time.Second
+	proBalanceInterval        = 2 * time.Second
+	proBalanceSystemCPUPct    = 55.0
+	proBalanceHogCPUPct       = 15.0
+	proBalanceSoloHogCPUPct   = 25.0
+	proBalanceReleaseCPUPct   = 6.0
+	proBalanceReleaseQuietDur = 6 * time.Second
+	islcFastCheckInterval     = 2 * time.Second
+	islcTriggerCooldown       = 90 * time.Second
+	islcLowPrioMinMB          = 512.0
+	gameTimerResolution100ns  = uint32(10000) // 1.0 ms
+	recentUnfocusedRetention  = 3 * time.Minute
+	winEpochDiff100ns         = int64(116444736000000000)
 )
+
+type proBalanceEntry struct {
+	name         string
+	restrainedAt time.Time
+	quietSince   time.Time
+}
+
+type timerBoostOps struct {
+	isFullscreen func() bool
+	setTimerRes  func(desired100ns uint32, set bool) (uint32, error)
+}
 
 var (
 	fgHookCbOnce   sync.Once
@@ -84,17 +106,23 @@ type Governor struct {
 	lastFgPID           uint32
 	lastFgKey           ProcKey
 	lastFgTree          []ProcKey
-	screenHibernated    []ProcKey
-	unfocusedSince      map[ProcKey]time.Time
-	lastAutoReap        time.Time
-	lastIntervalClean   time.Time
-	lastISLCClean       time.Time
-	lastHouseKeeping    time.Time
-	lastSlowMaint       time.Time
-	lastCapEnforce      time.Time
-	lastReport          *ReapReport
-	sessionCleanCount   int
-	sessionFreedMB      float64
+	screenHibernated      []ProcKey
+	unfocusedSince        map[ProcKey]time.Time
+	recentUnfocused       map[ProcKey]time.Time
+	proBalanceActive      map[ProcKey]proBalanceEntry
+	lastProBalance        time.Time
+	lastProBalanceLog     time.Time
+	lastISLCCheck         time.Time
+	timerBoostActive      bool
+	lastAutoReap          time.Time
+	lastIntervalClean     time.Time
+	lastISLCClean         time.Time
+	lastHouseKeeping      time.Time
+	lastSlowMaint         time.Time
+	lastCapEnforce        time.Time
+	lastReport            *ReapReport
+	sessionCleanCount     int
+	sessionFreedMB        float64
 	screenOffTimer        *time.Timer
 	batteryOverlayTimer   *time.Timer
 	pendingPowerReconcile bool
@@ -122,6 +150,7 @@ type Governor struct {
 	stopOnce      sync.Once
 
 	lowMemOps *lowMemWatcherOps
+	timerOps  *timerBoostOps
 }
 
 func NewGovernor(
@@ -145,27 +174,32 @@ func NewGovernor(
 	}
 	initPower := winapi.QuerySystemPower()
 	stopCtx, stopCancel := context.WithCancel(context.Background())
-	return &Governor{
-		snapshotter:    snapshotter,
-		ledger:         ledger,
-		reaper:         reaper,
-		extGuard:       extGuard,
-		activity:       NewActivityLog(defaultActivityCapacity),
-		logger:         logger,
-		policy:         cfg,
-		powerState:     initPower,
-		appliedBatMode: initPower.OnBattery || initPower.BatterySaverOn,
-		unfocusedSince: make(map[ProcKey]time.Time, 64),
-		focusCh:        make(chan uint32, 32),
-		powerWakeCh:    make(chan struct{}, 4),
-		powerEvtCh:     make(chan struct{}, 1),
-		lowMemWakeCh:   make(chan struct{}, 1),
-		stopCh:         make(chan struct{}),
-		stopCtx:        stopCtx,
-		stopCancel:     stopCancel,
-		hookReadyCh:    make(chan struct{}),
-		hookDoneCh:     make(chan struct{}),
+	g := &Governor{
+		snapshotter:      snapshotter,
+		ledger:           ledger,
+		reaper:           reaper,
+		extGuard:         extGuard,
+		activity:         NewActivityLog(defaultActivityCapacity),
+		logger:           logger,
+		policy:           cfg,
+		powerState:       initPower,
+		appliedBatMode:   initPower.OnBattery || initPower.BatterySaverOn,
+		unfocusedSince:   make(map[ProcKey]time.Time, 64),
+		recentUnfocused:  make(map[ProcKey]time.Time, 64),
+		proBalanceActive: make(map[ProcKey]proBalanceEntry, 16),
+		focusCh:          make(chan uint32, 32),
+		powerWakeCh:      make(chan struct{}, 4),
+		powerEvtCh:       make(chan struct{}, 1),
+		lowMemWakeCh:     make(chan struct{}, 1),
+		stopCh:           make(chan struct{}),
+		stopCtx:          stopCtx,
+		stopCancel:       stopCancel,
+		hookReadyCh:      make(chan struct{}),
+		hookDoneCh:       make(chan struct{}),
 	}
+	reaper.SetRecentlyUnfocusedLookup(g.IsRecentlyUnfocused)
+	reaper.SetOnPostCleanDone(g.handleAsyncPostCleanDone)
+	return g
 }
 
 func (g *Governor) ExtGuard() *ExtGuard {
@@ -217,9 +251,84 @@ func (g *Governor) TogglePauseFor(d time.Duration) bool {
 	}
 	g.pausedUntil = now.Add(d)
 	g.mu.Unlock()
+	g.releaseAllProBalance(true)
+	g.disableGameTimerBoost()
 	g.activity.Add(ActivityPower, fmt.Sprintf("已暂停自动优化 %d 分钟", int(d.Minutes())), "")
 	g.notifyStateChange()
 	return true
+}
+
+// IsRecentlyUnfocused reports whether key lost foreground focus within window.
+// Used by Reaper for cold-hot stratification (protecting hot Alt-Tab targets from full WS eviction).
+func (g *Governor) IsRecentlyUnfocused(key ProcKey, window time.Duration) bool {
+	if window <= 0 || key.PID == 0 {
+		return false
+	}
+	g.mu.Lock()
+	since, ok := g.recentUnfocused[key]
+	g.mu.Unlock()
+	if !ok {
+		return false
+	}
+	return time.Since(since) < window
+}
+
+func (g *Governor) handleAsyncPostCleanDone(upd PostCleanUpdate) {
+	var extraFreed float64
+	var loadBefore, loadAfter uint32
+	g.mu.Lock()
+	if g.lastReport != nil {
+		cp := *g.lastReport
+		prevGain := cp.FreedUsedMB
+		if cp.FreedFreeZeroMB > prevGain {
+			prevGain = cp.FreedFreeZeroMB
+		}
+		if upd.CombinedMB > 0 {
+			cp.CombinedMB = upd.CombinedMB
+		}
+		if upd.ModifiedFlushed {
+			cp.ModifiedFlushed = true
+		}
+		if upd.UsedAfterMB > 0 || upd.MemLoadAfter > 0 {
+			cp.MemLoadAfter = upd.MemLoadAfter
+			cp.UsedAfterMB = upd.UsedAfterMB
+			cp.FreedUsedMB = upd.FreedUsedMB
+			cp.FreeAfterMB = upd.FreeAfterMB
+			cp.FreedFreeZeroMB = upd.FreedFreeZeroMB
+			cp.AvailAfterMB = upd.AvailAfterMB
+			cp.NetFreedAvailMB = upd.NetFreedAvailMB
+			cp.StandbyAfterMB = upd.StandbyAfterMB
+			cp.StandbyP0AfterMB = upd.StandbyP0AfterMB
+		}
+		newGain := cp.FreedUsedMB
+		if cp.FreedFreeZeroMB > newGain {
+			newGain = cp.FreedFreeZeroMB
+		}
+		if newGain > prevGain && newGain > 0 {
+			delta := newGain - prevGain
+			if prevGain < 0 {
+				delta = newGain
+			}
+			g.sessionFreedMB += delta
+			extraFreed = delta
+		}
+		loadBefore = cp.MemLoadBefore
+		loadAfter = cp.MemLoadAfter
+		g.lastReport = &cp
+	}
+	g.mu.Unlock()
+
+	if extraFreed >= 32 || upd.CombinedMB >= 16 {
+		detail := fmt.Sprintf("内存占用 %d%% → %d%%", loadBefore, loadAfter)
+		if extraFreed >= 32 {
+			detail += fmt.Sprintf("，追加释放 %.0f MB", extraFreed)
+		}
+		if upd.CombinedMB >= 16 {
+			detail += fmt.Sprintf("，合并重复页 %.0f MB", upd.CombinedMB)
+		}
+		g.activity.Add(ActivityClean, "快速清理二阶段深度回收完成", detail)
+	}
+	g.notifyStateChange()
 }
 
 func (g *Governor) IsPaused() (bool, time.Duration) {
@@ -301,6 +410,12 @@ func (g *Governor) ApplyPolicy(cfg config.Config) {
 	}
 
 	g.applyBatteryHardwareProfile(onBat, cfg)
+	if !cfg.EnableProBalance {
+		g.releaseAllProBalance(!onBat && !cfg.ACBackgroundEco)
+	}
+	if !cfg.EnableGameTimerBoost || onBat {
+		g.disableGameTimerBoost()
+	}
 	if g.isStopped() {
 		return
 	}
@@ -455,16 +570,8 @@ func (g *Governor) Start() error {
 	// Pre-warm CoreAudio session cache asynchronously so the first manual reap never waits on COM.
 	winapi.WarmupAudioCacheAsync()
 
-	g.reaper.SetOnAsyncCombineDone(func(combinedMB float64) {
-		g.mu.Lock()
-		if g.lastReport != nil {
-			cp := *g.lastReport
-			cp.CombinedMB = combinedMB
-			g.lastReport = &cp
-		}
-		g.mu.Unlock()
-		g.notifyStateChange()
-	})
+	g.reaper.SetRecentlyUnfocusedLookup(g.IsRecentlyUnfocused)
+	g.reaper.SetOnPostCleanDone(g.handleAsyncPostCleanDone)
 
 	if snap, err := g.snapshotter.Capture(false); err == nil {
 		if snap.ForegroundPID != 0 {
@@ -591,6 +698,7 @@ func (g *Governor) Stop() {
 		}
 		activeGovernor.CompareAndSwap(g, nil)
 
+		g.disableGameTimerBoost()
 		var jobsReleased int
 		if g.extGuard != nil {
 			jobsReleased = g.extGuard.ReleaseAll()
@@ -640,6 +748,14 @@ func (g *Governor) SetOverlayMode(idx int) error {
 	return nil
 }
 
+// CachedPowerState returns the last known AC/DC & display snapshot under lock without blocking on OS syscalls.
+func (g *Governor) CachedPowerState() winapi.PowerStateSnapshot {
+	g.mu.Lock()
+	ps := g.powerState
+	g.mu.Unlock()
+	return ps
+}
+
 func (g *Governor) CurrentPowerState() winapi.PowerStateSnapshot {
 	live := winapi.QuerySystemPower()
 	g.mu.Lock()
@@ -674,6 +790,9 @@ func (g *Governor) reconcilePowerMode(forceNotify bool) {
 
 	if modeChanged {
 		g.applyBatteryHardwareProfile(nowBat, pol)
+		if nowBat {
+			g.disableGameTimerBoost()
+		}
 		if g.isStopped() {
 			return
 		}
@@ -968,6 +1087,7 @@ func (g *Governor) handleDisplayTransition(displayOn bool) {
 		return
 	}
 
+	g.disableGameTimerBoost()
 	g.notifyStateChange()
 	if onBat && allowScreenHib {
 		g.mu.Lock()
@@ -1161,23 +1281,31 @@ func (g *Governor) runAdaptiveDyeLoop() {
 }
 
 func (g *Governor) handleForegroundFocusEvent(newFgPID uint32) (nextDue time.Duration, hasPending bool, allowDye bool, ok bool) {
+	g.mu.Lock()
+	blThrottleFg := g.policy.BlacklistThrottleForeground
+	g.mu.Unlock()
+
+	// Zero-latency foreground un-throttle: restore the newly focused PID's CPU/Memory/I/O/EcoQoS
+	// immediately (<0.1 ms) BEFORE taking a full NtQuerySystemInformation process snapshot.
+	fastRestored := 0
+	if newFgPID != 0 && !blThrottleFg {
+		fastRestored = g.ledger.RestoreByPID(newFgPID)
+	}
+
 	snap, err := g.snapshotter.Capture(false)
 	if err != nil {
 		return 0, false, false, false
 	}
 
-	g.mu.Lock()
-	blThrottleFg := g.policy.BlacklistThrottleForeground
-	g.mu.Unlock()
-
 	paused, _ := g.IsPaused()
 	newTree := snap.ExpandAppTree(newFgPID)
 	if len(newTree) > 0 {
 		restorable := filterRestorableForeground(snap, newTree, blThrottleFg)
-		if restored := g.ledger.RestoreSubtree(restorable); restored > 0 {
+		treeRestored := g.ledger.RestoreSubtree(restorable)
+		if totalRestored := fastRestored + treeRestored; totalRestored > 0 {
 			if fgProc, hasFg := snap.Procs[newFgPID]; hasFg {
 				g.activity.Add(ActivityEco, fmt.Sprintf("恢复前台 %s", fgProc.Name),
-					fmt.Sprintf("整树恢复 %d 个进程", restored))
+					fmt.Sprintf("整树恢复 %d 个进程", totalRestored))
 			}
 		}
 		if blThrottleFg && !paused {
@@ -1186,6 +1314,11 @@ func (g *Governor) handleForegroundFocusEvent(newFgPID uint32) (nextDue time.Dur
 					g.ledger.ApplyBackgroundDye(k)
 				}
 			}
+		}
+	} else if fastRestored > 0 {
+		if fgProc, hasFg := snap.Procs[newFgPID]; hasFg {
+			g.activity.Add(ActivityEco, fmt.Sprintf("恢复前台 %s", fgProc.Name),
+				fmt.Sprintf("极速恢复 %d 个进程", fastRestored))
 		}
 	}
 	if g.extGuard != nil {
@@ -1213,6 +1346,15 @@ func (g *Governor) handleForegroundFocusEvent(newFgPID uint32) (nextDue time.Dur
 			delete(g.unfocusedSince, k)
 		}
 	}
+	for k, ts := range g.recentUnfocused {
+		if _, alive := snap.AliveKeys[k]; !alive || now.Sub(ts) > recentUnfocusedRetention {
+			delete(g.recentUnfocused, k)
+		}
+	}
+	for k := range newTreeKeySet {
+		delete(g.recentUnfocused, k)
+		delete(g.proBalanceActive, k)
+	}
 	trackUnfocused := func(prevKey ProcKey) {
 		if prevKey.PID == 0 {
 			return
@@ -1228,6 +1370,7 @@ func (g *Governor) handleForegroundFocusEvent(newFgPID uint32) (nextDue time.Dur
 			immediateBlacklist = append(immediateBlacklist, prevKey)
 			return
 		}
+		g.recentUnfocused[prevKey] = now
 		if allowDye {
 			if _, already := g.unfocusedSince[prevKey]; !already {
 				g.unfocusedSince[prevKey] = now
@@ -1805,29 +1948,57 @@ func (g *Governor) runPeriodicMaintenanceLoop() {
 			lastSlow := g.lastSlowMaint
 			lastCap := g.lastCapEnforce
 			lastHK := g.lastHouseKeeping
+			lastPB := g.lastProBalance
+			lastISLCCheck := g.lastISLCCheck
 			g.mu.Unlock()
 
 			if !dispOff {
 				now := time.Now()
+				paused, _ := g.IsPaused()
 				g.notifyTrayRefresh()
 				g.checkFastThresholdTrigger()
+				g.reconcileGameTimerBoost(onBat, false, paused, pol.EnableGameTimerBoost)
 
-				// Fast memory-cap guard cadence (4s AC / 8s DC) whenever cap rules exist.
-				if g.extGuard != nil && g.extGuard.HasCapRules() {
+				// Fast 2-tier ISLC Standby bloat guard (checked every >= 2s instead of slow 10-20s tick).
+				if pol.EnableISLCGuard && !paused && (lastISLCCheck.IsZero() || now.Sub(lastISLCCheck) >= islcFastCheckInterval) {
+					g.mu.Lock()
+					g.lastISLCCheck = now
+					g.mu.Unlock()
+					g.checkFastISLCGuard(now, onBat, pol)
+				}
+
+				needCap := g.extGuard != nil && g.extGuard.HasCapRules() && !paused
+				capDue := false
+				if needCap {
 					capInt := acCapEnforceInterval
 					if onBat {
 						capInt = dcCapEnforceInterval
 					}
-					if paused, _ := g.IsPaused(); !paused && (lastCap.IsZero() || now.Sub(lastCap) >= capInt) {
-						g.mu.Lock()
+					capDue = lastCap.IsZero() || now.Sub(lastCap) >= capInt
+				}
+				pbDue := pol.EnableProBalance && !paused && (lastPB.IsZero() || now.Sub(lastPB) >= proBalanceInterval)
+
+				// Share a single lightweight Snapshotter.Capture(false) between ProBalance and ExtGuard caps.
+				if capDue || pbDue {
+					g.mu.Lock()
+					if capDue {
 						g.lastCapEnforce = now
-						g.mu.Unlock()
-						if snap, err := g.snapshotter.Capture(false); err == nil {
+					}
+					if pbDue {
+						g.lastProBalance = now
+					}
+					g.mu.Unlock()
+
+					if snap, err := g.snapshotter.Capture(false); err == nil {
+						if capDue && g.extGuard != nil {
 							res := g.extGuard.EnforcePersistentCaps(snap)
 							if res.NewlyCapped > 0 || res.Trimmed > 0 {
 								g.recordCapEnforcement(res)
 								g.notifyStateChange()
 							}
+						}
+						if pbDue {
+							g.runProBalanceTick(snap, now)
 						}
 					}
 				}
@@ -1909,7 +2080,246 @@ func (g *Governor) checkFastThresholdTrigger() {
 	}
 }
 
-// checkSlowAutoTriggers evaluates ISLC Standby bloat guard and optional periodic cleanup interval.
+// checkFastISLCGuard executes a 2-tier Standby bloat purge:
+//  1. If P0+P1 low-priority standby >= 512 MB, purge P0/P1 first (<2 ms) to preserve hot P5-P7 caches.
+//  2. Only escalate to full P0-P7 Standby purge if Free+Zero still remains below ISLCFreeBelowMB.
+func (g *Governor) checkFastISLCGuard(now time.Time, onBat bool, pol config.Config) {
+	if !pol.EnableISLCGuard {
+		return
+	}
+	g.mu.Lock()
+	lastISLC := g.lastISLCClean
+	g.mu.Unlock()
+	if !lastISLC.IsZero() && now.Sub(lastISLC) < islcTriggerCooldown {
+		return
+	}
+
+	ml, errML := winapi.QueryMemoryListInfo()
+	if errML != nil {
+		return
+	}
+	standbyMB := totalStandbyMB(ml)
+	freeZeroMB := float64(ml.FreePageCount+ml.ZeroPageCount) * pageSizeBytes / (1024 * 1024)
+	if standbyMB < pol.ISLCStandbyMB || freeZeroMB >= pol.ISLCFreeBelowMB {
+		return
+	}
+
+	g.mu.Lock()
+	g.lastISLCClean = now
+	g.mu.Unlock()
+
+	lowPrioMB := float64(ml.PageCountByPriority[0]+ml.PageCountByPriority[1]) * pageSizeBytes / (1024 * 1024)
+	var rep *ReapReport
+	var err error
+	if lowPrioMB >= islcLowPrioMinMB {
+		rep, err = g.reaper.ReapAreas(TriggerGameStandbyGuard, onBat, nil, "缓存轻释放 (P0/P1)")
+		if err == nil && rep != nil && rep.FreeAfterMB >= pol.ISLCFreeBelowMB {
+			g.recordReport(rep)
+			g.logf("[ISLC] Tier-1 P0/P1 purge sufficient: Free+Zero %.0f->%.0f MB in %.1f ms",
+				rep.FreeBeforeMB, rep.FreeAfterMB, float64(rep.TotalElapsed.Microseconds())/1000.0)
+			g.notifyStateChange()
+			g.notifyAutoCleanDone(rep)
+			return
+		}
+	}
+
+	if rep2, err2 := g.reaper.Reap(TriggerISLCStandby, onBat); err2 == nil && rep2 != nil {
+		g.recordReport(rep2)
+		g.logf("[ISLC] Tier-2 full Standby purge: Standby %.0f->%.0f MB, Free+Zero %.0f->%.0f MB in %.1f ms",
+			rep2.StandbyBeforeMB, rep2.StandbyAfterMB, rep2.FreeBeforeMB, rep2.FreeAfterMB,
+			float64(rep2.TotalElapsed.Microseconds())/1000.0)
+		g.notifyStateChange()
+		g.notifyAutoCleanDone(rep2)
+	}
+}
+
+// runProBalanceTick dynamically detects CPU contention and immediately restrains non-exempt
+// high-CPU background processes (0s grace, even when ACBackgroundEco is off), automatically
+// restoring them once their CPU usage settles.
+func (g *Governor) runProBalanceTick(snap *SystemSnapshot, now time.Time) {
+	if snap == nil || !snap.HasCPUSample {
+		return
+	}
+	g.mu.Lock()
+	pol := g.policy
+	onBat := g.powerState.OnBattery || g.powerState.BatterySaverOn
+	stopped := g.stopped
+	g.mu.Unlock()
+	if stopped || !pol.EnableProBalance {
+		return
+	}
+
+	totalCPU := 0.0
+	for _, p := range snap.Procs {
+		if p.CPUPercent > 0 {
+			totalCPU += p.CPUPercent
+		}
+	}
+	if totalCPU > 100.0 {
+		totalCPU = 100.0
+	}
+
+	var toRestrain []*ProcEntry
+	var toRelease []ProcKey
+
+	g.mu.Lock()
+	// Prune dead processes and evaluate active restraints for release.
+	for k, st := range g.proBalanceActive {
+		p, alive := snap.Procs[k.PID]
+		if !alive || p.Key != k {
+			delete(g.proBalanceActive, k)
+			continue
+		}
+		if p.ExemptReason != ExemptNone {
+			delete(g.proBalanceActive, k)
+			if !(p.IsBlacklisted && pol.BlacklistThrottleForeground) {
+				toRelease = append(toRelease, k)
+			}
+			continue
+		}
+		if p.CPUPercent < proBalanceReleaseCPUPct && totalCPU < proBalanceSystemCPUPct {
+			if st.quietSince.IsZero() {
+				st.quietSince = now
+				g.proBalanceActive[k] = st
+			} else if now.Sub(st.quietSince) >= proBalanceReleaseQuietDur {
+				delete(g.proBalanceActive, k)
+				// Only restore if regular EcoQoS/Blacklist shouldn't keep it dyed.
+				if !p.IsBlacklisted && !onBat && !pol.ACBackgroundEco {
+					toRelease = append(toRelease, k)
+				}
+			}
+		} else if !st.quietSince.IsZero() {
+			st.quietSince = time.Time{}
+			g.proBalanceActive[k] = st
+		}
+	}
+
+	// Identify new background CPU hogs during contention or solo runaway spikes.
+	for _, p := range snap.Procs {
+		if p.ExemptReason != ExemptNone || p.IsBlacklisted {
+			continue
+		}
+		if _, already := g.proBalanceActive[p.Key]; already {
+			continue
+		}
+		if g.ledger.IsDyed(p.Key) {
+			continue
+		}
+		hog := (totalCPU >= proBalanceSystemCPUPct && p.CPUPercent >= proBalanceHogCPUPct) ||
+			p.CPUPercent >= proBalanceSoloHogCPUPct
+		if hog {
+			toRestrain = append(toRestrain, p)
+		}
+	}
+	g.mu.Unlock()
+
+	restoredCnt := 0
+	for _, k := range toRelease {
+		if g.ledger.RestoreProcess(k) {
+			restoredCnt++
+		}
+	}
+
+	restrainedCnt := 0
+	var restrainedNames []string
+	for _, p := range toRestrain {
+		if g.ledger.ApplyBackgroundDye(p.Key) {
+			g.mu.Lock()
+			if !g.stopped {
+				g.proBalanceActive[p.Key] = proBalanceEntry{name: p.Name, restrainedAt: now}
+			}
+			g.mu.Unlock()
+			restrainedCnt++
+			restrainedNames = appendUniqueName(restrainedNames, p.Name)
+		}
+	}
+
+	if restrainedCnt > 0 {
+		g.mu.Lock()
+		canLog := now.Sub(g.lastProBalanceLog) >= 15*time.Second
+		if canLog {
+			g.lastProBalanceLog = now
+		}
+		g.mu.Unlock()
+		if canLog {
+			g.logf("[ProBalance] Restrained %d background CPU hog(s) at %.0f%% total CPU (%s)",
+				restrainedCnt, totalCPU, summarizeNames(restrainedNames, restrainedCnt))
+			g.activity.Add(ActivityEco, fmt.Sprintf("抗卡顿守护临时压制 %d 个高占用后台", restrainedCnt),
+				fmt.Sprintf("%s（系统 CPU %.0f%%，负载回落后自动恢复）", summarizeNames(restrainedNames, restrainedCnt), totalCPU))
+		}
+		g.notifyStateChange()
+	} else if restoredCnt > 0 {
+		g.notifyStateChange()
+	}
+}
+
+func (g *Governor) releaseAllProBalance(restoreProcesses bool) {
+	g.mu.Lock()
+	if len(g.proBalanceActive) == 0 {
+		g.mu.Unlock()
+		return
+	}
+	keys := make([]ProcKey, 0, len(g.proBalanceActive))
+	for k := range g.proBalanceActive {
+		keys = append(keys, k)
+	}
+	clear(g.proBalanceActive)
+	g.mu.Unlock()
+	if restoreProcesses {
+		g.ledger.RestoreSubtree(keys)
+	}
+}
+
+func (g *Governor) getTimerBoostOps() timerBoostOps {
+	if g.timerOps != nil {
+		return *g.timerOps
+	}
+	return timerBoostOps{
+		isFullscreen: winapi.IsForegroundFullscreenApp,
+		setTimerRes:  winapi.SetTimerResolution,
+	}
+}
+
+func (g *Governor) reconcileGameTimerBoost(onBat, dispOff, paused, enable bool) {
+	tOps := g.getTimerBoostOps()
+	g.mu.Lock()
+	stopped := g.stopped
+	active := g.timerBoostActive
+	g.mu.Unlock()
+
+	want := enable && !onBat && !dispOff && !paused && !stopped && tOps.isFullscreen()
+	if want && !active {
+		if actual, err := tOps.setTimerRes(gameTimerResolution100ns, true); err == nil {
+			g.mu.Lock()
+			if g.stopped {
+				g.mu.Unlock()
+				_, _ = tOps.setTimerRes(gameTimerResolution100ns, false)
+				return
+			}
+			g.timerBoostActive = true
+			g.mu.Unlock()
+			g.logf("[TimerBoost] Enabled 1ms fullscreen timer resolution (actual=%.2f ms)", float64(actual)/10000.0)
+			g.activity.Add(ActivityPower, "全屏高精度定时器已启用", fmt.Sprintf("当前系统时钟精度 %.2f ms", float64(actual)/10000.0))
+		}
+	} else if !want && active {
+		g.disableGameTimerBoost()
+	}
+}
+
+func (g *Governor) disableGameTimerBoost() {
+	g.mu.Lock()
+	wasActive := g.timerBoostActive
+	g.timerBoostActive = false
+	g.mu.Unlock()
+	if !wasActive {
+		return
+	}
+	tOps := g.getTimerBoostOps()
+	_, _ = tOps.setTimerRes(gameTimerResolution100ns, false)
+	g.logf("[TimerBoost] Released fullscreen high-precision timer resolution")
+}
+
+// checkSlowAutoTriggers evaluates optional periodic cleanup interval (ISLC is handled on the fast cadence).
 func (g *Governor) checkSlowAutoTriggers() {
 	if paused, _ := g.IsPaused(); paused {
 		return
@@ -1919,34 +2329,11 @@ func (g *Governor) checkSlowAutoTriggers() {
 	pol := g.policy
 	onBat := g.powerState.OnBattery || g.powerState.BatterySaverOn
 	lastInt := g.lastIntervalClean
-	lastISLC := g.lastISLCClean
 	g.mu.Unlock()
 
 	now := time.Now()
 
-	// 1. ISLC Standby bloat guard (Standby >= threshold AND Free+Zero < floor)
-	if pol.EnableISLCGuard && now.Sub(lastISLC) >= 2*time.Minute {
-		if ml, errML := winapi.QueryMemoryListInfo(); errML == nil {
-			standbyMB := totalStandbyMB(ml)
-			freeZeroMB := float64(ml.FreePageCount+ml.ZeroPageCount) * pageSizeBytes / (1024 * 1024)
-			if standbyMB >= pol.ISLCStandbyMB && freeZeroMB < pol.ISLCFreeBelowMB {
-				g.mu.Lock()
-				g.lastISLCClean = now
-				g.mu.Unlock()
-				if rep, err := g.reaper.Reap(TriggerISLCStandby, onBat); err == nil && rep != nil {
-					g.recordReport(rep)
-					g.logf("[ISLC] Standby %.0f->%.0f MB, Free+Zero %.0f->%.0f MB in %.1f ms",
-						rep.StandbyBeforeMB, rep.StandbyAfterMB, rep.FreeBeforeMB, rep.FreeAfterMB,
-						float64(rep.TotalElapsed.Microseconds())/1000.0)
-					g.notifyStateChange()
-					g.notifyAutoCleanDone(rep)
-				}
-				return
-			}
-		}
-	}
-
-	// 2. Optional periodic cleanup interval
+	// Optional periodic cleanup interval
 	if pol.AutoCleanIntervalMin > 0 {
 		interval := time.Duration(pol.AutoCleanIntervalMin) * time.Minute
 		if lastInt.IsZero() {

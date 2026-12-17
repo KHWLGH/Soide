@@ -182,6 +182,10 @@ func (s *Shell) buildAboutDiagnosticsText(memText, elevText, logPath string) str
 	if s.cfg.MemoryCapMode == config.MemoryCapModeHardCommit {
 		capMode = "严格硬顶"
 	}
+	vibMode := "系统模糊 (Mica/Acrylic)"
+	if s.cfg.UIVibrancyMode == config.UIVibrancySolid {
+		vibMode = "高性能纯色"
+	}
 	lines := []string{
 		fmt.Sprintf("Soide v%s (%s/%s)", config.AppVersion, runtime.GOOS, runtime.GOARCH),
 		"License: MPL-2.0",
@@ -189,6 +193,7 @@ func (s *Shell) buildAboutDiagnosticsText(memText, elevText, logPath string) str
 		fmt.Sprintf("Runtime: %s", runtime.Version()),
 		fmt.Sprintf("Memory: %s (Load %d%%)", memText, s.memStatus.MemoryLoad),
 		fmt.Sprintf("Privilege: %s", elevText),
+		fmt.Sprintf("UI: %s | ProBalance=%v | GameTimerBoost=%v", vibMode, s.cfg.EnableProBalance, s.cfg.EnableGameTimerBoost),
 		fmt.Sprintf("Rules: Whitelist=%d, Blacklist=%d, MemoryCaps=%d (%s)",
 			len(s.cfg.WhitelistRules), len(s.cfg.BlacklistRules), len(s.cfg.ProcessMemoryCapsMB), capMode),
 		fmt.Sprintf("Config: %s", s.cfgPath),

@@ -18,6 +18,8 @@ type ProcKey struct {
 type SavedProcState struct {
 	MemoryPriority    uint32
 	PriorityClass     uint32
+	IOPriority        uint32
+	HasIOPriority     bool
 	ThrottleCtrlMask  uint32
 	ThrottleStateMask uint32
 }
@@ -35,6 +37,8 @@ type procPolicyOps struct {
 	setMemPrio    func(h uintptr, prio uint32) error
 	getPrioClass  func(h uintptr) uint32
 	setPrioClass  func(h uintptr, prioClass uint32) error
+	getIoPrio     func(h uintptr) (uint32, error)
+	setIoPrio     func(h uintptr, ioPrio uint32) error
 	getPowerThrot func(h uintptr) (winapi.ProcessPowerThrottlingState, error)
 	setPowerThrot func(h uintptr, ctrlMask, stateMask uint32) error
 }
@@ -85,6 +89,8 @@ func (l *Ledger) ops() procPolicyOps {
 		setMemPrio:    winapi.SetProcessMemoryPriority,
 		getPrioClass:  winapi.GetProcessPriorityClass,
 		setPrioClass:  winapi.SetProcessPriorityClass,
+		getIoPrio:     winapi.GetProcessIOPriority,
+		setIoPrio:     winapi.SetProcessIOPriority,
 		getPowerThrot: winapi.GetProcessPowerThrottling,
 		setPowerThrot: winapi.SetProcessPowerThrottling,
 	}
@@ -191,6 +197,15 @@ func (l *Ledger) ApplyEcoPriorityToExisting() int {
 			if ops.setPrioClass(h, effTarget) == nil {
 				updated++
 			}
+			if ops.setIoPrio != nil && orig.HasIOPriority {
+				targetIO := winapi.IoPriorityLow
+				if effTarget == winapi.IdlePriorityClass {
+					targetIO = winapi.IoPriorityVeryLow
+				}
+				if orig.IOPriority >= targetIO {
+					_ = ops.setIoPrio(h, targetIO)
+				}
+			}
 			ops.closeHandle(h)
 		}
 
@@ -242,10 +257,20 @@ func (l *Ledger) ApplyBackgroundDyeWithHandle(key ProcKey, h uintptr) bool {
 		}
 		origCPUClass := ops.getPrioClass(h)
 		origThrot, _ := ops.getPowerThrot(h)
+		var origIO uint32
+		var hasIO bool
+		if ops.getIoPrio != nil {
+			if v, errIO := ops.getIoPrio(h); errIO == nil {
+				origIO = v
+				hasIO = true
+			}
+		}
 
 		saved = SavedProcState{
 			MemoryPriority:    origPrio,
 			PriorityClass:     origCPUClass,
+			IOPriority:        origIO,
+			HasIOPriority:     hasIO,
 			ThrottleCtrlMask:  origThrot.ControlMask,
 			ThrottleStateMask: origThrot.StateMask,
 		}
@@ -264,7 +289,22 @@ func (l *Ledger) ApplyBackgroundDyeWithHandle(key ProcKey, h uintptr) bool {
 		err3 = err1 // don't count skipped CPU class change as an independent success
 	}
 
-	if err1 != nil && err2 != nil && err3 != nil {
+	// 4th governance layer: throttle background disk/NVMe I/O priority (IoPriorityLow / IoPriorityVeryLow)
+	// so background indexing/updates/caching never stall foreground I/O queues.
+	err4 := err1
+	if ops.setIoPrio != nil && saved.HasIOPriority {
+		targetIO := winapi.IoPriorityLow
+		if targetPrio == winapi.IdlePriorityClass {
+			targetIO = winapi.IoPriorityVeryLow
+		}
+		canLowerIO := saved.IOPriority == winapi.IoPriorityNormal ||
+			(targetIO == winapi.IoPriorityVeryLow && saved.IOPriority == winapi.IoPriorityLow)
+		if canLowerIO {
+			err4 = ops.setIoPrio(h, targetIO)
+		}
+	}
+
+	if err1 != nil && err2 != nil && err3 != nil && err4 != nil {
 		l.mu.Lock()
 		l.releaseKeyLocked(key)
 		l.mu.Unlock()
@@ -324,6 +364,26 @@ func (l *Ledger) RestoreSubtree(keys []ProcKey) int {
 		}
 	}
 	return restored
+}
+
+// RestoreByPID immediately restores any dyed ledger entry matching pid without requiring
+// a full NtQuerySystemInformation snapshot first (sub-0.1ms foreground un-throttle path).
+func (l *Ledger) RestoreByPID(pid uint32) int {
+	if pid == 0 {
+		return 0
+	}
+	l.mu.Lock()
+	var matched []ProcKey
+	for k := range l.procs {
+		if k.PID == pid {
+			matched = append(matched, k)
+		}
+	}
+	l.mu.Unlock()
+	if len(matched) == 0 {
+		return 0
+	}
+	return l.RestoreSubtree(matched)
 }
 
 // RestoreMatching restores every dyed process for which pred returns true.
@@ -789,6 +849,10 @@ func restoreWithHandle(ops procPolicyOps, h uintptr, orig SavedProcState) {
 
 	if orig.PriorityClass != 0 {
 		_ = ops.setPrioClass(h, orig.PriorityClass)
+	}
+
+	if ops.setIoPrio != nil && orig.HasIOPriority {
+		_ = ops.setIoPrio(h, orig.IOPriority)
 	}
 
 	// Reset EcoQoS & timer throttling back to OS-managed defaults first, then re-apply

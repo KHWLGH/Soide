@@ -22,8 +22,12 @@ var (
 	procRemoveWindowSubclass = modComctl32.NewProc("RemoveWindowSubclass")
 	procDefSubclassProc      = modComctl32.NewProc("DefSubclassProc")
 
-	procEnumThreadWindows = modUser32.NewProc("EnumThreadWindows")
+	procEnumThreadWindows        = modUser32.NewProc("EnumThreadWindows")
+	procSetForegroundWindow      = modUser32.NewProc("SetForegroundWindow")
+	procAllowSetForegroundWindow = modUser32.NewProc("AllowSetForegroundWindow")
 )
+
+const asfwAny = ^uintptr(0) // ASFW_ANY = (DWORD)-1
 
 type trayHookEntry struct {
 	id uint64
@@ -88,6 +92,21 @@ func findCurrentThreadWindowByClass(targetClass string) uintptr {
 	trayEnumTargetClass = ""
 	trayEnumMu.Unlock()
 	return found
+}
+
+// PrepareForegroundForTray primes Windows foreground activation on the UI thread's hidden
+// MyGoApp window right before showing a tray-anchored flyout. This avoids Windows 11
+// taskbar/overflow focus bounces across elevated/non-elevated integrity boundaries.
+func PrepareForegroundForTray() bool {
+	if procAllowSetForegroundWindow.Find() == nil {
+		_, _, _ = procAllowSetForegroundWindow.Call(asfwAny)
+	}
+	hwnd := findCurrentThreadWindowByClass(myGoAppClassName)
+	if hwnd == 0 || procSetForegroundWindow.Find() != nil {
+		return false
+	}
+	r, _, _ := procSetForegroundWindow.Call(hwnd)
+	return r != 0
 }
 
 // InstallTrayMiddleClickHook attaches a comctl32 window subclass to the current UI thread's
