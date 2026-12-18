@@ -127,6 +127,9 @@ type telemetrySample struct {
 	cappedCount      int
 	cleanCount       int
 	freedMB          float64
+	hasWSLState      bool
+	wslAlive         bool
+	wslResidentMB    float64
 	lastReport       *engine.ReapReport
 	snap             *engine.SystemSnapshot
 }
@@ -177,6 +180,8 @@ type Shell struct {
 	win               *mygo.Window
 	winVibrancy       mygo.Vibrancy
 	winReopening      bool
+	winRestoreBounds  mygo.Rectangle
+	winRestoreMax     bool
 	flyout            *mygo.Window
 	flyoutVibrancy    mygo.Vibrancy
 	flyoutDestroying  bool
@@ -184,18 +189,22 @@ type Shell struct {
 	uninstallTrayHook func()
 
 	// Serialized async config commit queue (prevents disk fsync & ApplyPolicy from blocking UI frames).
-	asyncConfigCommit bool
-	commitMu          sync.Mutex
-	commitTimer       *time.Timer
-	commitWorkerBusy  bool
-	commitPending     bool
-	commitCfg         config.Config
-	commitRefreshTray bool
-	commitDoneCh      chan struct{}
-	configCommitHook  func(cfg config.Config) error
+	asyncConfigCommit  bool
+	commitMu           sync.Mutex
+	commitTimer        *time.Timer
+	commitWorkerBusy   bool
+	commitPending      bool
+	commitCfg          config.Config
+	commitRefreshTray  bool
+	commitRefreshProc  bool
+	commitRefreshRules bool
+	commitActions      []func()
+	commitDoneCh       chan struct{}
+	configCommitHook   func(cfg config.Config) error
 
 	// Testability hooks (nil uses production mygo / winapi implementations).
 	uiRunner             func(fn func())
+	flyoutBlurCheckHook  func() bool
 	hotkeyRegister       func(acc string, fn func()) error
 	hotkeyUnregister     func(acc string)
 	trayDestroyHook      func(t *mygo.Tray)
@@ -353,6 +362,7 @@ func NewShell(
 		isElevated:      isElevated,
 		privWarning:     privWarning,
 		cfg:             cfg,
+		overlayMode:     1,
 		lastTrayPct:     -1,
 		selectedProc:    -1,
 		ruleEditIndex:   -1,
@@ -537,8 +547,24 @@ func (s *Shell) saveConfigOrToast() bool {
 // In live GUI runs (asyncConfigCommit=true), disk fsync and OS policy application execute on a
 // serialized background worker with optional debounce (for sliders) so UI frames never stutter.
 func (s *Shell) commitConfig(debounce time.Duration, refreshTray bool, syncOnError func(errMsg string)) bool {
+	return s.commitConfigWithActions(debounce, refreshTray, false, false, syncOnError)
+}
+
+// commitConfigWithActions executes optional OS rollback/cleanup actions strictly serialized with
+// config persistence and Governor.ApplyPolicy on the single commit worker, then updates UI state.
+func (s *Shell) commitConfigWithActions(
+	debounce time.Duration,
+	refreshTray, refreshProc, refreshRules bool,
+	syncOnError func(errMsg string),
+	actions ...func(),
+) bool {
 	s.cfg.Normalize()
 	if !s.asyncConfigCommit {
+		for _, fn := range actions {
+			if fn != nil {
+				fn()
+			}
+		}
 		savedOK := s.saveConfigOrToast()
 		if !savedOK && syncOnError != nil && s.pendingToast != "" {
 			msg := s.pendingToast
@@ -546,8 +572,15 @@ func (s *Shell) commitConfig(debounce time.Duration, refreshTray bool, syncOnErr
 			syncOnError(msg)
 		}
 		s.gov.ApplyPolicy(s.cfg)
+		s.cappedCount = s.extGuard.ActiveCapCount()
 		if refreshTray {
 			s.updateTrayAppearance(true)
+		}
+		if refreshProc {
+			s.rebuildProcessRowsAsync()
+		}
+		if refreshRules {
+			s.refreshRuleMatchCacheAsync()
 		}
 		s.invalidateWindow()
 		s.invalidateFlyout()
@@ -560,6 +593,17 @@ func (s *Shell) commitConfig(debounce time.Duration, refreshTray bool, syncOnErr
 	s.commitPending = true
 	if refreshTray {
 		s.commitRefreshTray = true
+	}
+	if refreshProc {
+		s.commitRefreshProc = true
+	}
+	if refreshRules {
+		s.commitRefreshRules = true
+	}
+	for _, fn := range actions {
+		if fn != nil {
+			s.commitActions = append(s.commitActions, fn)
+		}
 	}
 	if s.commitDoneCh == nil {
 		s.commitDoneCh = make(chan struct{})
@@ -603,11 +647,23 @@ func (s *Shell) startConfigCommitWorker() {
 			}
 			cfgSnap := s.commitCfg
 			wantTray := s.commitRefreshTray
+			wantProc := s.commitRefreshProc
+			wantRules := s.commitRefreshRules
+			pendingActions := s.commitActions
+			s.commitActions = nil
 			s.commitPending = false
 			s.commitRefreshTray = false
+			s.commitRefreshProc = false
+			s.commitRefreshRules = false
 			hook := s.configCommitHook
 			cfgPath := s.cfgPath
 			s.commitMu.Unlock()
+
+			for _, fn := range pendingActions {
+				if fn != nil {
+					fn()
+				}
+			}
 
 			var saveErr error
 			if hook != nil {
@@ -618,6 +674,7 @@ func (s *Shell) startConfigCommitWorker() {
 			if !s.explicitQuit.Load() {
 				s.gov.ApplyPolicy(cfgSnap)
 			}
+			activeCaps := s.extGuard.ActiveCapCount()
 
 			s.runOnUI(func() {
 				if s.explicitQuit.Load() {
@@ -631,7 +688,13 @@ func (s *Shell) startConfigCommitWorker() {
 				if wantTray {
 					s.updateTrayAppearance(true)
 				}
-				s.cappedCount = s.extGuard.ActiveCapCount()
+				s.cappedCount = activeCaps
+				if wantProc && s.hasOpenWindow() && s.activeTab == 1 {
+					s.rebuildProcessRowsAsync()
+				}
+				if wantRules && s.hasOpenWindow() && s.activeTab == 2 {
+					s.refreshRuleMatchCacheAsync()
+				}
 				s.invalidateWindow()
 				s.invalidateFlyout()
 			})
@@ -648,12 +711,19 @@ func (s *Shell) flushPendingConfigCommit() {
 	}
 	hasPending := s.commitPending
 	cfgSnap := s.commitCfg
+	pendingActions := s.commitActions
+	s.commitActions = nil
 	s.commitPending = false
 	doneCh := s.commitDoneCh
 	hook := s.configCommitHook
 	cfgPath := s.cfgPath
 	s.commitMu.Unlock()
 
+	for _, fn := range pendingActions {
+		if fn != nil {
+			fn()
+		}
+	}
 	if hasPending {
 		if hook != nil {
 			_ = hook(cfgSnap)
@@ -808,9 +878,17 @@ func (s *Shell) applyVibrancyPreferenceChange() {
 				s.win = nil
 				s.mu.Unlock()
 
+				wasMax := cur.IsMaximized()
+				var prevBounds mygo.Rectangle
+				if !wasMax {
+					prevBounds = cur.Bounds()
+				}
+
 				cur.Destroy()
 
 				s.mu.Lock()
+				s.winRestoreBounds = prevBounds
+				s.winRestoreMax = wasMax
 				s.winReopening = false
 				s.mu.Unlock()
 				s.OpenOrFocusConsole()
@@ -893,8 +971,19 @@ func (s *Shell) Run(forceMinimized bool) error {
 			needAudio := hasWin && s.activeTabAtomic.Load() == 1
 			needSnap := needAudio || hasFly
 			var sample telemetrySample
+			var bgOverlay int
+			var bgWSLAlive bool
+			var bgWSLMB float64
+			hasBgSync := false
 			if hasWin || hasFly {
 				sample = s.collectTelemetrySampleScoped(needAudio, needSnap)
+			} else {
+				// Keep cached overlay mode and WSL2 visibility accurate even while minimized to tray.
+				bgOverlay = s.gov.CurrentOverlayMode()
+				wslRun, wslBytes, _ := s.snapshotter.LastWSLState()
+				bgWSLAlive = wslRun
+				bgWSLMB = float64(wslBytes) / (1024 * 1024)
+				hasBgSync = true
 			}
 			s.runOnUI(func() {
 				if s.explicitQuit.Load() {
@@ -906,6 +995,10 @@ func (s *Shell) Run(forceMinimized bool) error {
 					s.applyTelemetrySample(sample, winOpen && s.activeTab == 1, flyOpen)
 					s.invalidateWindow()
 					s.invalidateFlyout()
+				} else if hasBgSync {
+					s.overlayMode = bgOverlay
+					s.wslAlive = bgWSLAlive
+					s.wslResidentMB = bgWSLMB
 				}
 				s.updateTrayAppearanceWithSample(sample.memStatus, sample.hasMemStatus, sample.powerSnap, false)
 			})
@@ -1038,7 +1131,14 @@ func (s *Shell) OpenOrFocusConsole() {
 	}
 
 	vib := s.desiredWindowVibrancy()
-	win := mygo.NewWindow(mygo.WindowOptions{
+	s.mu.Lock()
+	restoreBounds := s.winRestoreBounds
+	restoreMax := s.winRestoreMax
+	s.winRestoreBounds = mygo.Rectangle{}
+	s.winRestoreMax = false
+	s.mu.Unlock()
+
+	winOpts := mygo.WindowOptions{
 		Title:          "Soide",
 		Width:          980,
 		Height:         640,
@@ -1048,7 +1148,17 @@ func (s *Shell) OpenOrFocusConsole() {
 		TitleBarHeight: 40,
 		Vibrancy:       vib,
 		Content:        ui.View(s.view),
-	})
+	}
+	if !restoreMax && restoreBounds.Width >= 860 && restoreBounds.Height >= 580 {
+		winOpts.Width = restoreBounds.Width
+		winOpts.Height = restoreBounds.Height
+		pos := mygo.Point{X: restoreBounds.X, Y: restoreBounds.Y}
+		winOpts.Position = &pos
+	}
+	win := mygo.NewWindow(winOpts)
+	if restoreMax {
+		win.Maximize()
+	}
 	_ = win.SetIcon(RenderAppIconPNG())
 
 	s.mu.Lock()
@@ -1182,6 +1292,9 @@ func formatReapToast(rep *engine.ReapReport) string {
 	}
 	if rep.CombinedMB >= 8 {
 		parts += fmt.Sprintf("，合并重复页 %s", formatBytesMB(rep.CombinedMB))
+	}
+	if rep.AsyncPostCleanPending {
+		parts += "（后台深度回收中）"
 	}
 	return parts
 }
@@ -1362,6 +1475,11 @@ func (s *Shell) initSystemTray() {
 
 	tray.OnRightClick(func() {
 		s.closeTrayFlyout()
+		s.overlayMode = s.gov.CurrentOverlayMode()
+		if wslRun, wslBytes, wslAt := s.snapshotter.LastWSLState(); !wslAt.IsZero() {
+			s.wslAlive = wslRun
+			s.wslResidentMB = float64(wslBytes) / (1024 * 1024)
+		}
 		s.refreshTelemetryAsync(false, false)
 		menu := s.buildTrayContextMenu()
 		tray.SetMenu(menu)
@@ -1662,7 +1780,7 @@ func (s *Shell) buildTrayContextMenu() *mygo.Menu {
 			Click:   toggleArea(func(a *config.CleanAreas) { a.StandbyAll = !a.StandbyAll }),
 		},
 		{
-			Label:   "待写入内存页",
+			Label:   "待写入内存页（后台异步）",
 			Type:    mygo.MenuItemCheckbox,
 			Checked: s.cfg.CleanAreas.ModifiedList,
 			Click:   toggleArea(func(a *config.CleanAreas) { a.ModifiedList = !a.ModifiedList }),
@@ -2091,6 +2209,25 @@ func (s *Shell) collectTelemetrySampleScoped(includeAudio bool, includeProcessSn
 	if includeProcessSnap || includeAudio {
 		if snap, err := s.snapshotter.Capture(includeAudio); err == nil {
 			sample.snap = snap
+			sample.hasWSLState = true
+			sample.wslAlive = snap.WSLRunning
+			sample.wslResidentMB = float64(snap.WSLPrivateBytes) / (1024 * 1024)
+		}
+	} else {
+		// Reuse Snapshotter's cached WSL2 state from Governor ticks; only refresh via lightweight
+		// Capture(false) if no process snapshot has been taken in the last 10 seconds.
+		wslRun, wslBytes, wslAt := s.snapshotter.LastWSLState()
+		if wslAt.IsZero() || time.Since(wslAt) >= 10*time.Second {
+			if snap, err := s.snapshotter.Capture(false); err == nil {
+				wslRun = snap.WSLRunning
+				wslBytes = snap.WSLPrivateBytes
+				wslAt = snap.TakenAt
+			}
+		}
+		if !wslAt.IsZero() {
+			sample.hasWSLState = true
+			sample.wslAlive = wslRun
+			sample.wslResidentMB = float64(wslBytes) / (1024 * 1024)
 		}
 	}
 	return sample
@@ -2122,6 +2259,10 @@ func (s *Shell) applyTelemetrySample(sample telemetrySample, buildProcessRows bo
 	s.lastReport = sample.lastReport
 	s.pushHistorySample()
 
+	if sample.hasWSLState {
+		s.wslAlive = sample.wslAlive
+		s.wslResidentMB = sample.wslResidentMB
+	}
 	if sample.snap != nil {
 		s.wslAlive = sample.snap.WSLRunning
 		s.wslResidentMB = float64(sample.snap.WSLPrivateBytes) / (1024 * 1024)

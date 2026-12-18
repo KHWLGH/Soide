@@ -48,11 +48,13 @@ func (t ReapTrigger) String() string {
 }
 
 type ReapReport struct {
+	RunID                    uint64
 	CompletedAt              time.Time
 	Trigger                  ReapTrigger
 	CustomLabel              string
 	OnBattery                bool
 	SkippedStripForDC        bool
+	AsyncPostCleanPending    bool
 	TotalElapsed             time.Duration
 	SnapshotElapsed          time.Duration
 	StripElapsed             time.Duration
@@ -110,6 +112,7 @@ type reboundRecord struct {
 // PostCleanUpdate reports additional memory reclaimed during Stage 2 async post-clean
 // (ModifiedList flush + follow-up StandbyLow + RegistryCache + Page Combine).
 type PostCleanUpdate struct {
+	RunID            uint64
 	ModifiedFlushed  bool
 	RegistryFlushed  bool
 	CombinedMB       float64
@@ -125,6 +128,7 @@ type PostCleanUpdate struct {
 }
 
 type asyncPostCleanSpec struct {
+	runID         uint64
 	doModified    bool
 	doStandbyLow  bool
 	doRegistry    bool
@@ -176,12 +180,14 @@ type Reaper struct {
 	onPostCleanDone   func(upd PostCleanUpdate)
 	recentlyUnfocused func(key ProcKey, window time.Duration) bool
 
-	reboundMu     sync.Mutex
-	backoff       map[ProcKey]backoffState
-	reaping       atomic.Bool
-	combining     atomic.Bool
-	postCleanMu   sync.Mutex
-	postCleanDone chan struct{}
+	reboundMu       sync.Mutex
+	backoff         map[ProcKey]backoffState
+	runSeq          atomic.Uint64
+	reaping         atomic.Bool
+	combining       atomic.Bool
+	postCleanMu     sync.Mutex
+	postCleanDone   chan struct{}
+	pendingPostSpec *asyncPostCleanSpec
 
 	timerMu       sync.Mutex
 	closed        bool
@@ -327,7 +333,9 @@ func (r *Reaper) ReapAreas(trigger ReapTrigger, onBattery bool, overrideAreas *c
 		usedBefore = float64(memBefore.TotalPhys-memBefore.AvailPhys) / (1024 * 1024)
 	}
 
+	runID := r.runSeq.Add(1)
 	report := &ReapReport{
+		RunID:             runID,
 		Trigger:           trigger,
 		CustomLabel:       customLabel,
 		OnBattery:         onBattery,
@@ -595,8 +603,15 @@ func (r *Reaper) ReapAreas(trigger ReapTrigger, onBattery bool, overrideAreas *c
 		}
 	}
 
-	// 2d. Modified Page List flush (writes dirty emptied WS pages out so they become reclaimable Standby/Free)
-	if areas.ModifiedList && (!onBattery || isDeep || isSingle) {
+	// Serialize synchronous Deep/Single-Area kernel list/cache flushes against any in-flight Stage 2
+	// async post-clean so we never execute overlapping CombinePages or FlushModifiedList kernel passes.
+	if (isDeep || isSingle) && (areas.ModifiedList || areas.RegistryCache || areas.CombinePages) {
+		r.cancelPendingAndWaitAsyncPostClean(10 * time.Second)
+	}
+
+	// 2d. Modified Page List flush (synchronous only on Deep/Single-Area; standard/auto runs it
+	// asynchronously in Stage 2 when enabled so Stage 1 stays <120ms).
+	if areas.ModifiedList && (isDeep || isSingle) {
 		if ops.execMemList(winapi.MemoryFlushModifiedList) == nil {
 			report.ModifiedFlushed = true
 		}
@@ -626,18 +641,20 @@ func (r *Reaper) ReapAreas(trigger ReapTrigger, onBattery bool, overrideAreas *c
 
 	r.populateAfterMetrics(report, tStart)
 
-	// Stage 2 async post-clean:
-	//   - On manual Quick Clean (even on battery), flush Modified Page List asynchronously +
-	//     follow-up StandbyLow + RegistryCache + CombinePages so Stage 1 stays <120ms while
-	//     dirty evicted pages still genuinely drop In-Use RAM shortly after.
-	//   - On AC auto-clean, execute RegistryCache + CombinePages (and ModifiedList if enabled) asynchronously.
+	// Stage 2 async post-clean (strictly respects user CleanAreas toggles):
+	//   - On manual Quick Clean (even on battery), run enabled ModifiedList (+ follow-up StandbyLow),
+	//     RegistryCache, and CombinePages asynchronously so Stage 1 stays <120ms while dirty evicted
+	//     pages still genuinely drop In-Use RAM shortly after.
+	//   - On AC auto-clean, execute enabled ModifiedList / RegistryCache / CombinePages asynchronously.
 	if !isDeep && !isSingle {
-		doMod := !report.ModifiedFlushed && (trigger == TriggerManual || (!onBattery && areas.ModifiedList))
+		doMod := !report.ModifiedFlushed && areas.ModifiedList && (trigger == TriggerManual || !onBattery)
 		doFollowStandbyLow := doMod && !areas.StandbyAll && areas.StandbyLow
 		doReg := areas.RegistryCache && (trigger == TriggerManual || !onBattery)
 		doComb := areas.CombinePages && (trigger == TriggerManual || !onBattery)
 		if doMod || doReg || doComb {
+			report.AsyncPostCleanPending = true
 			r.launchAsyncPostClean(asyncPostCleanSpec{
+				runID:         runID,
 				doModified:    doMod,
 				doStandbyLow:  doFollowStandbyLow,
 				doRegistry:    doReg,
@@ -689,83 +706,122 @@ func (r *Reaper) launchAsyncPostClean(spec asyncPostCleanSpec) {
 	}
 
 	r.postCleanMu.Lock()
-	if !r.combining.CompareAndSwap(false, true) {
+	if r.combining.Load() {
+		// Coalesce back-to-back cleans instead of silently dropping the latest Stage 2 request.
+		cp := spec
+		r.pendingPostSpec = &cp
 		r.postCleanMu.Unlock()
 		return
 	}
+	r.combining.Store(true)
 	done := make(chan struct{})
 	r.postCleanDone = done
 	r.postCleanMu.Unlock()
 
 	ops := r.ops()
 	go func() {
+		finished := false
 		defer func() {
 			_ = recover()
-			r.postCleanMu.Lock()
-			if r.postCleanDone == done {
-				r.postCleanDone = nil
+			if !finished {
+				r.postCleanMu.Lock()
+				r.pendingPostSpec = nil
+				if r.postCleanDone == done {
+					r.postCleanDone = nil
+				}
+				r.combining.Store(false)
+				r.postCleanMu.Unlock()
+				close(done)
 			}
-			r.postCleanMu.Unlock()
-			close(done)
-			r.combining.Store(false)
 		}()
 
-		r.timerMu.Lock()
-		closedNow := r.closed
-		r.timerMu.Unlock()
-		if closedNow {
-			return
-		}
+		cur := spec
+		for {
+			r.timerMu.Lock()
+			closedNow := r.closed
+			r.timerMu.Unlock()
+			if closedNow {
+				break
+			}
 
-		var upd PostCleanUpdate
-		if spec.doModified {
-			if ops.execMemList(winapi.MemoryFlushModifiedList) == nil {
-				upd.ModifiedFlushed = true
+			upd := PostCleanUpdate{RunID: cur.runID}
+			if cur.doModified {
+				if ops.execMemList(winapi.MemoryFlushModifiedList) == nil {
+					upd.ModifiedFlushed = true
+				}
+				if cur.doStandbyLow {
+					_ = ops.execMemList(winapi.MemoryPurgeLowPriorityStandbyList)
+				}
 			}
-			if spec.doStandbyLow {
-				_ = ops.execMemList(winapi.MemoryPurgeLowPriorityStandbyList)
+			if cur.doRegistry {
+				if ops.flushRegCache() == nil {
+					upd.RegistryFlushed = true
+				}
 			}
-		}
-		if spec.doRegistry {
-			if ops.flushRegCache() == nil {
-				upd.RegistryFlushed = true
+			if cur.doCombine {
+				pagesCombined, errComb := ops.combinePages()
+				if errComb == nil && pagesCombined > 0 {
+					upd.CombinedMB = float64(pagesCombined) * pageSizeBytes / (1024 * 1024)
+				}
 			}
-		}
-		if spec.doCombine {
-			pagesCombined, errComb := ops.combinePages()
-			if errComb == nil && pagesCombined > 0 {
-				upd.CombinedMB = float64(pagesCombined) * pageSizeBytes / (1024 * 1024)
-			}
-		}
 
-		memAfter, errM := ops.queryGlobalMem()
-		listAfter, _ := ops.queryMemList()
-		if errM == nil && memAfter.TotalPhys > 0 {
-			usedAfter := float64(0)
-			if memAfter.TotalPhys >= memAfter.AvailPhys {
-				usedAfter = float64(memAfter.TotalPhys-memAfter.AvailPhys) / (1024 * 1024)
+			memAfter, errM := ops.queryGlobalMem()
+			listAfter, _ := ops.queryMemList()
+			if errM == nil && memAfter.TotalPhys > 0 {
+				usedAfter := float64(0)
+				if memAfter.TotalPhys >= memAfter.AvailPhys {
+					usedAfter = float64(memAfter.TotalPhys-memAfter.AvailPhys) / (1024 * 1024)
+				}
+				upd.MemLoadAfter = memAfter.MemoryLoad
+				upd.UsedAfterMB = usedAfter
+				upd.FreedUsedMB = cur.usedBeforeMB - usedAfter
+				upd.FreeAfterMB = float64(listAfter.FreePageCount+listAfter.ZeroPageCount) * pageSizeBytes / (1024 * 1024)
+				upd.FreedFreeZeroMB = upd.FreeAfterMB - cur.freeBeforeMB
+				upd.AvailAfterMB = float64(memAfter.AvailPhys) / (1024 * 1024)
+				upd.NetFreedAvailMB = upd.AvailAfterMB - cur.availBeforeMB
+				upd.StandbyAfterMB = totalStandbyMB(listAfter)
+				upd.StandbyP0AfterMB = float64(listAfter.PageCountByPriority[0]) * pageSizeBytes / (1024 * 1024)
 			}
-			upd.MemLoadAfter = memAfter.MemoryLoad
-			upd.UsedAfterMB = usedAfter
-			upd.FreedUsedMB = spec.usedBeforeMB - usedAfter
-			upd.FreeAfterMB = float64(listAfter.FreePageCount+listAfter.ZeroPageCount) * pageSizeBytes / (1024 * 1024)
-			upd.FreedFreeZeroMB = upd.FreeAfterMB - spec.freeBeforeMB
-			upd.AvailAfterMB = float64(memAfter.AvailPhys) / (1024 * 1024)
-			upd.NetFreedAvailMB = upd.AvailAfterMB - spec.availBeforeMB
-			upd.StandbyAfterMB = totalStandbyMB(listAfter)
-			upd.StandbyP0AfterMB = float64(listAfter.PageCountByPriority[0]) * pageSizeBytes / (1024 * 1024)
-		}
 
-		r.cfgMu.RLock()
-		postCB := r.onPostCleanDone
-		combCB := r.onCombineDone
-		r.cfgMu.RUnlock()
-		if postCB != nil {
-			postCB(upd)
-		} else if combCB != nil && upd.CombinedMB > 0 {
-			combCB(upd.CombinedMB)
+			r.cfgMu.RLock()
+			postCB := r.onPostCleanDone
+			combCB := r.onCombineDone
+			r.cfgMu.RUnlock()
+			if postCB != nil {
+				postCB(upd)
+			} else if combCB != nil && upd.CombinedMB > 0 {
+				combCB(upd.CombinedMB)
+			}
+
+			r.timerMu.Lock()
+			closedAfter := r.closed
+			r.timerMu.Unlock()
+
+			r.postCleanMu.Lock()
+			if closedAfter || r.pendingPostSpec == nil {
+				r.pendingPostSpec = nil
+				if r.postCleanDone == done {
+					r.postCleanDone = nil
+				}
+				r.combining.Store(false)
+				finished = true
+				r.postCleanMu.Unlock()
+				close(done)
+				return
+			}
+			next := *r.pendingPostSpec
+			r.pendingPostSpec = nil
+			r.postCleanMu.Unlock()
+			cur = next
 		}
 	}()
+}
+
+func (r *Reaper) cancelPendingAndWaitAsyncPostClean(timeout time.Duration) {
+	r.postCleanMu.Lock()
+	r.pendingPostSpec = nil
+	r.postCleanMu.Unlock()
+	r.WaitAsyncPostClean(timeout)
 }
 
 // WaitAsyncPostClean waits up to timeout for any in-flight async post-clean

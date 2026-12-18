@@ -1049,3 +1049,31 @@ func TestTimerResolutionQueryAndSetRelease(t *testing.T) {
 		t.Fatalf("SetTimerResolution(10000, false) release failed: %v", err)
 	}
 }
+
+func TestQueryProcessWorkingSetBytesAndTaskbarClassClassifier(t *testing.T) {
+	hSelf, _, _ := procGetCurrentProcess.Call()
+	ws, err := QueryProcessWorkingSetBytes(hSelf)
+	if err != nil {
+		t.Fatalf("QueryProcessWorkingSetBytes(self) failed: %v", err)
+	}
+	if ws < 1024*1024 {
+		t.Fatalf("unexpectedly tiny working set for test process: %d bytes", ws)
+	}
+
+	for _, cls := range []string{
+		"Shell_TrayWnd",
+		"Shell_SecondaryTrayWnd",
+		"NotifyIconOverflowWindow",
+		"TopLevelWindowForOverflowXamlIsland",
+		"MyGoApp",
+	} {
+		if !IsTaskbarOrTrayClassName(cls) {
+			t.Fatalf("IsTaskbarOrTrayClassName(%q) = false, want true", cls)
+		}
+	}
+	for _, cls := range []string{"", "Chrome_WidgetWin_1", "Progman", "WorkerW", "CabinetWClass"} {
+		if IsTaskbarOrTrayClassName(cls) {
+			t.Fatalf("IsTaskbarOrTrayClassName(%q) = true, want false", cls)
+		}
+	}
+}

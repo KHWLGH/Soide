@@ -36,6 +36,7 @@ var (
 	procGetProcessWorkingSetSizeEx = modKernel32.NewProc("GetProcessWorkingSetSizeEx")
 	procSetProcessWorkingSetSizeEx = modKernel32.NewProc("SetProcessWorkingSetSizeEx")
 	procK32EmptyWorkingSet         = modKernel32.NewProc("K32EmptyWorkingSet")
+	procK32GetProcessMemoryInfo    = modKernel32.NewProc("K32GetProcessMemoryInfo")
 	procGlobalMemoryStatusEx       = modKernel32.NewProc("GlobalMemoryStatusEx")
 	procCreateMemoryResourceNotif  = modKernel32.NewProc("CreateMemoryResourceNotification")
 	procQueryMemoryResourceNotif   = modKernel32.NewProc("QueryMemoryResourceNotification")
@@ -55,6 +56,7 @@ var (
 	procGetWindowLongPtrW          = modUser32.NewProc("GetWindowLongPtrW")
 	procIsZoomed                   = modUser32.NewProc("IsZoomed")
 	procGetClassNameW              = modUser32.NewProc("GetClassNameW")
+	procGetAsyncKeyState           = modUser32.NewProc("GetAsyncKeyState")
 	procMonitorFromWindow          = modUser32.NewProc("MonitorFromWindow")
 	procGetMonitorInfoW            = modUser32.NewProc("GetMonitorInfoW")
 	procSetWinEventHook            = modUser32.NewProc("SetWinEventHook")
@@ -912,6 +914,39 @@ func EmptyProcessWorkingSet(hProcess uintptr) error {
 	return nil
 }
 
+type processMemoryCountersEx struct {
+	CB                         uint32
+	PageFaultCount             uint32
+	PeakWorkingSetSize         uintptr
+	WorkingSetSize             uintptr
+	QuotaPeakPagedPoolUsage    uintptr
+	QuotaPagedPoolUsage        uintptr
+	QuotaPeakNonPagedPoolUsage uintptr
+	QuotaNonPagedPoolUsage     uintptr
+	PagefileUsage              uintptr
+	PeakPagefileUsage          uintptr
+	PrivateUsage               uintptr
+}
+
+// QueryProcessWorkingSetBytes queries the live resident WorkingSetSize (in bytes)
+// for a process handle opened with PROCESS_QUERY_LIMITED_INFORMATION.
+func QueryProcessWorkingSetBytes(hProcess uintptr) (uintptr, error) {
+	if hProcess == 0 {
+		return 0, fmt.Errorf("invalid process handle")
+	}
+	var pmc processMemoryCountersEx
+	pmc.CB = uint32(unsafe.Sizeof(pmc))
+	r1, _, err := procK32GetProcessMemoryInfo.Call(
+		hProcess,
+		uintptr(unsafe.Pointer(&pmc)),
+		uintptr(pmc.CB),
+	)
+	if r1 == 0 {
+		return 0, err
+	}
+	return pmc.WorkingSetSize, nil
+}
+
 // SoftTrimProcessWorkingSet immediately trims excess cold pages down to targetMaxBytes while
 // keeping the hottest working set resident, then restores the process's original working-set
 // quota so it is never permanently capped. Preserves any existing HARDWS_MAX_ENABLE cap.
@@ -1067,6 +1102,44 @@ func GetForegroundPID() uint32 {
 
 func GetForegroundPIDFromHwnd(hwnd uintptr) uint32 {
 	return resolveForegroundPIDForHwnd(hwnd)
+}
+
+// IsTaskbarOrTrayClassName reports whether a Win32 window class belongs to the Windows taskbar,
+// Windows 11 tray overflow drawer, or MyGo's hidden tray host window.
+func IsTaskbarOrTrayClassName(className string) bool {
+	switch strings.ToLower(strings.TrimSpace(className)) {
+	case "shell_traywnd",
+		"shell_secondarytraywnd",
+		"notifyiconoverflowwindow",
+		"toplevelwindowforoverflowxamlisland",
+		"mygoapp":
+		return true
+	default:
+		return false
+	}
+}
+
+// IsForegroundTaskbarOrOverflow detects whether the current OS foreground window is the Windows
+// taskbar/tray overflow drawer (or transiently empty) and the user is NOT pressing Escape.
+// Used to distinguish spurious Win11 tray focus bounces from intentional click-away or Escape closes.
+func IsForegroundTaskbarOrOverflow() bool {
+	const vkEscape = 0x1B
+	if procGetAsyncKeyState.Find() == nil {
+		st, _, _ := procGetAsyncKeyState.Call(uintptr(vkEscape))
+		if uint16(st)&0x8000 != 0 {
+			return false
+		}
+	}
+	hwnd, _, _ := procGetForegroundWindow.Call()
+	if hwnd == 0 {
+		return true
+	}
+	var clsBuf [64]uint16
+	n, _, _ := procGetClassNameW.Call(hwnd, uintptr(unsafe.Pointer(&clsBuf[0])), uintptr(len(clsBuf)))
+	if n == 0 {
+		return false
+	}
+	return IsTaskbarOrTrayClassName(syscall.UTF16ToString(clsBuf[:n]))
 }
 
 // IsForegroundFullscreenApp detects whether the user is running a fullscreen game, presentation,

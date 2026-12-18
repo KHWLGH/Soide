@@ -24,16 +24,21 @@ const (
 	dcMaintenanceInterval     = 20 * time.Second
 	acCapEnforceInterval      = 4 * time.Second
 	dcCapEnforceInterval      = 8 * time.Second
-	proBalanceInterval        = 2 * time.Second
-	proBalanceSystemCPUPct    = 55.0
-	proBalanceHogCPUPct       = 15.0
-	proBalanceSoloHogCPUPct   = 25.0
-	proBalanceReleaseCPUPct   = 6.0
-	proBalanceReleaseQuietDur = 6 * time.Second
-	islcFastCheckInterval     = 2 * time.Second
-	islcTriggerCooldown       = 90 * time.Second
-	islcLowPrioMinMB          = 512.0
-	gameTimerResolution100ns  = uint32(10000) // 1.0 ms
+	proBalanceInterval         = 2 * time.Second
+	proBalanceSystemCPUPct     = 55.0
+	proBalanceSoloTotalMinPct  = 35.0
+	proBalanceHogCPUPct        = 15.0
+	proBalanceSoloHogCPUPct    = 25.0
+	proBalanceReleaseCPUPct    = 6.0
+	proBalanceReleaseQuietDur  = 6 * time.Second
+	proBalanceBusyIdleCPUPct   = 0.5
+	proBalanceBusyIdleMaxTotal = 85.0
+	proBalanceBusyIdleQuietDur = 12 * time.Second
+	islcFastCheckInterval      = 2 * time.Second
+	islcTriggerCooldown        = 90 * time.Second
+	islcLowPrioMinMB           = 512.0
+	gameTimerCheckInterval     = 2 * time.Second
+	gameTimerResolution100ns   = uint32(10000) // 1.0 ms
 	recentUnfocusedRetention  = 3 * time.Minute
 	winEpochDiff100ns         = int64(116444736000000000)
 )
@@ -113,6 +118,8 @@ type Governor struct {
 	lastProBalance        time.Time
 	lastProBalanceLog     time.Time
 	lastISLCCheck         time.Time
+	lastTrayRefresh       time.Time
+	lastTimerBoostCheck   time.Time
 	timerBoostActive      bool
 	lastAutoReap          time.Time
 	lastIntervalClean     time.Time
@@ -121,6 +128,8 @@ type Governor struct {
 	lastSlowMaint         time.Time
 	lastCapEnforce        time.Time
 	lastReport            *ReapReport
+	lastRecordedRunID     uint64
+	pendingPostClean      map[uint64]PostCleanUpdate
 	sessionCleanCount     int
 	sessionFreedMB        float64
 	screenOffTimer        *time.Timer
@@ -136,6 +145,7 @@ type Governor struct {
 	powerWakeCh   chan struct{}
 	powerEvtCh    chan struct{}
 	lowMemWakeCh  chan struct{}
+	maintWakeCh   chan struct{}
 	stopCh        chan struct{}
 	stopCtx       context.Context
 	stopCancel    context.CancelFunc
@@ -187,10 +197,12 @@ func NewGovernor(
 		unfocusedSince:   make(map[ProcKey]time.Time, 64),
 		recentUnfocused:  make(map[ProcKey]time.Time, 64),
 		proBalanceActive: make(map[ProcKey]proBalanceEntry, 16),
+		pendingPostClean: make(map[uint64]PostCleanUpdate, 4),
 		focusCh:          make(chan uint32, 32),
 		powerWakeCh:      make(chan struct{}, 4),
 		powerEvtCh:       make(chan struct{}, 1),
 		lowMemWakeCh:     make(chan struct{}, 1),
+		maintWakeCh:      make(chan struct{}, 1),
 		stopCh:           make(chan struct{}),
 		stopCtx:          stopCtx,
 		stopCancel:       stopCancel,
@@ -246,6 +258,7 @@ func (g *Governor) TogglePauseFor(d time.Duration) bool {
 			}
 		}
 		g.activity.Add(ActivityPower, "恢复自动优化", "继续后台节能与自动内存清理")
+		g.wakeMaintenanceLoop()
 		g.notifyStateChange()
 		return false
 	}
@@ -254,8 +267,19 @@ func (g *Governor) TogglePauseFor(d time.Duration) bool {
 	g.releaseAllProBalance(true)
 	g.disableGameTimerBoost()
 	g.activity.Add(ActivityPower, fmt.Sprintf("已暂停自动优化 %d 分钟", int(d.Minutes())), "")
+	g.wakeMaintenanceLoop()
 	g.notifyStateChange()
 	return true
+}
+
+func (g *Governor) wakeMaintenanceLoop() {
+	if g.maintWakeCh == nil {
+		return
+	}
+	select {
+	case g.maintWakeCh <- struct{}{}:
+	default:
+	}
 }
 
 // IsRecentlyUnfocused reports whether key lost foreground focus within window.
@@ -273,61 +297,106 @@ func (g *Governor) IsRecentlyUnfocused(key ProcKey, window time.Duration) bool {
 	return time.Since(since) < window
 }
 
-func (g *Governor) handleAsyncPostCleanDone(upd PostCleanUpdate) {
-	var extraFreed float64
-	var loadBefore, loadAfter uint32
-	g.mu.Lock()
-	if g.lastReport != nil {
-		cp := *g.lastReport
-		prevGain := cp.FreedUsedMB
-		if cp.FreedFreeZeroMB > prevGain {
-			prevGain = cp.FreedFreeZeroMB
-		}
-		if upd.CombinedMB > 0 {
-			cp.CombinedMB = upd.CombinedMB
-		}
-		if upd.ModifiedFlushed {
-			cp.ModifiedFlushed = true
-		}
-		if upd.UsedAfterMB > 0 || upd.MemLoadAfter > 0 {
-			cp.MemLoadAfter = upd.MemLoadAfter
-			cp.UsedAfterMB = upd.UsedAfterMB
-			cp.FreedUsedMB = upd.FreedUsedMB
-			cp.FreeAfterMB = upd.FreeAfterMB
-			cp.FreedFreeZeroMB = upd.FreedFreeZeroMB
-			cp.AvailAfterMB = upd.AvailAfterMB
-			cp.NetFreedAvailMB = upd.NetFreedAvailMB
-			cp.StandbyAfterMB = upd.StandbyAfterMB
-			cp.StandbyP0AfterMB = upd.StandbyP0AfterMB
-		}
-		newGain := cp.FreedUsedMB
-		if cp.FreedFreeZeroMB > newGain {
-			newGain = cp.FreedFreeZeroMB
-		}
-		if newGain > prevGain && newGain > 0 {
-			delta := newGain - prevGain
-			if prevGain < 0 {
-				delta = newGain
-			}
-			g.sessionFreedMB += delta
-			extraFreed = delta
-		}
-		loadBefore = cp.MemLoadBefore
-		loadAfter = cp.MemLoadAfter
-		g.lastReport = &cp
+func (g *Governor) applyPostCleanUpdateLocked(upd PostCleanUpdate) (extraFreed float64, loadBefore, loadAfter uint32, applied bool) {
+	if g.lastReport == nil {
+		return 0, 0, 0, false
 	}
-	g.mu.Unlock()
+	if upd.RunID != 0 && g.lastReport.RunID != 0 && g.lastReport.RunID != upd.RunID {
+		return 0, 0, 0, false
+	}
+	cp := *g.lastReport
+	cp.AsyncPostCleanPending = false
+	prevGain := cp.FreedUsedMB
+	if cp.FreedFreeZeroMB > prevGain {
+		prevGain = cp.FreedFreeZeroMB
+	}
+	if upd.CombinedMB > 0 {
+		cp.CombinedMB = upd.CombinedMB
+	}
+	if upd.ModifiedFlushed {
+		cp.ModifiedFlushed = true
+	}
+	if upd.UsedAfterMB > 0 || upd.MemLoadAfter > 0 {
+		cp.MemLoadAfter = upd.MemLoadAfter
+		cp.UsedAfterMB = upd.UsedAfterMB
+		cp.FreedUsedMB = upd.FreedUsedMB
+		cp.FreeAfterMB = upd.FreeAfterMB
+		cp.FreedFreeZeroMB = upd.FreedFreeZeroMB
+		cp.AvailAfterMB = upd.AvailAfterMB
+		cp.NetFreedAvailMB = upd.NetFreedAvailMB
+		cp.StandbyAfterMB = upd.StandbyAfterMB
+		cp.StandbyP0AfterMB = upd.StandbyP0AfterMB
+	}
+	newGain := cp.FreedUsedMB
+	if cp.FreedFreeZeroMB > newGain {
+		newGain = cp.FreedFreeZeroMB
+	}
+	if newGain > prevGain && newGain > 0 {
+		delta := newGain - prevGain
+		if prevGain < 0 {
+			delta = newGain
+		}
+		g.sessionFreedMB += delta
+		extraFreed = delta
+	}
+	loadBefore = cp.MemLoadBefore
+	loadAfter = cp.MemLoadAfter
+	g.lastReport = &cp
+	return extraFreed, loadBefore, loadAfter, true
+}
 
-	if extraFreed >= 32 || upd.CombinedMB >= 16 {
+func (g *Governor) recordStage2Activity(extraFreed, combinedMB float64, loadBefore, loadAfter uint32) {
+	if extraFreed >= 32 || combinedMB >= 16 {
 		detail := fmt.Sprintf("内存占用 %d%% → %d%%", loadBefore, loadAfter)
 		if extraFreed >= 32 {
 			detail += fmt.Sprintf("，追加释放 %.0f MB", extraFreed)
 		}
-		if upd.CombinedMB >= 16 {
-			detail += fmt.Sprintf("，合并重复页 %.0f MB", upd.CombinedMB)
+		if combinedMB >= 16 {
+			detail += fmt.Sprintf("，合并重复页 %.0f MB", combinedMB)
 		}
 		g.activity.Add(ActivityClean, "快速清理二阶段深度回收完成", detail)
 	}
+}
+
+func (g *Governor) handleAsyncPostCleanDone(upd PostCleanUpdate) {
+	var extraFreed float64
+	var loadBefore, loadAfter uint32
+	var applied bool
+
+	g.mu.Lock()
+	if upd.RunID != 0 && (g.lastReport == nil || upd.RunID > g.lastRecordedRunID) {
+		// Stage 2 finished before recordReport(rep) ran on the caller goroutine;
+		// stash it by RunID so recordReport merges it deterministically without losing data.
+		if g.pendingPostClean == nil {
+			g.pendingPostClean = make(map[uint64]PostCleanUpdate, 4)
+		}
+		if len(g.pendingPostClean) >= 8 {
+			var oldest uint64
+			for id := range g.pendingPostClean {
+				if oldest == 0 || id < oldest {
+					oldest = id
+				}
+			}
+			if oldest != 0 {
+				delete(g.pendingPostClean, oldest)
+			}
+		}
+		g.pendingPostClean[upd.RunID] = upd
+		g.mu.Unlock()
+		return
+	}
+	if upd.RunID != 0 && upd.RunID < g.lastRecordedRunID {
+		// Superseded by a newer clean report; never overwrite the newer run's metrics.
+		g.mu.Unlock()
+		return
+	}
+	extraFreed, loadBefore, loadAfter, applied = g.applyPostCleanUpdateLocked(upd)
+	g.mu.Unlock()
+
+	if !applied {
+		return
+	}
+	g.recordStage2Activity(extraFreed, upd.CombinedMB, loadBefore, loadAfter)
 	g.notifyStateChange()
 }
 
@@ -411,7 +480,9 @@ func (g *Governor) ApplyPolicy(cfg config.Config) {
 
 	g.applyBatteryHardwareProfile(onBat, cfg)
 	if !cfg.EnableProBalance {
-		g.releaseAllProBalance(!onBat && !cfg.ACBackgroundEco)
+		// Every entry in proBalanceActive was dyed exclusively by ProBalance; restore cleanly
+		// so disabling ProBalance never leaves temporary-spike processes orphaned in EcoQoS.
+		g.releaseAllProBalance(true)
 	}
 	if !cfg.EnableGameTimerBoost || onBat {
 		g.disableGameTimerBoost()
@@ -463,6 +534,7 @@ func (g *Governor) ApplyPolicy(cfg config.Config) {
 		}
 	}
 
+	g.wakeMaintenanceLoop()
 	g.notifyStateChange()
 
 	select {
@@ -851,22 +923,50 @@ func (g *Governor) recordReport(rep *ReapReport) {
 	if rep == nil {
 		return
 	}
+	var mergedStage2 bool
+	var stage2Extra, stage2Comb float64
+	var stage2Before, stage2After uint32
+	var stage1Rep ReapReport
+
 	g.mu.Lock()
-	g.lastReport = rep
+	cp := *rep
+	stage1Rep = cp
+	g.lastReport = &cp
+	if cp.RunID > g.lastRecordedRunID {
+		g.lastRecordedRunID = cp.RunID
+	}
 	g.sessionCleanCount++
-	gained := rep.FreedUsedMB
-	if rep.FreedFreeZeroMB > gained {
-		gained = rep.FreedFreeZeroMB
+	gained := cp.FreedUsedMB
+	if cp.FreedFreeZeroMB > gained {
+		gained = cp.FreedFreeZeroMB
 	}
 	if gained > 0 {
 		g.sessionFreedMB += gained
 	}
+	if cp.RunID != 0 && len(g.pendingPostClean) > 0 {
+		if upd, ok := g.pendingPostClean[cp.RunID]; ok {
+			delete(g.pendingPostClean, cp.RunID)
+			stage2Extra, stage2Before, stage2After, mergedStage2 = g.applyPostCleanUpdateLocked(upd)
+			stage2Comb = upd.CombinedMB
+			if mergedStage2 && g.lastReport != nil {
+				*rep = *g.lastReport
+			}
+		}
+		for id := range g.pendingPostClean {
+			if id <= g.lastRecordedRunID {
+				delete(g.pendingPostClean, id)
+			}
+		}
+	}
 	g.mu.Unlock()
 
-	ms := float64(rep.TotalElapsed.Microseconds()) / 1000.0
+	ms := float64(stage1Rep.TotalElapsed.Microseconds()) / 1000.0
 	g.activity.Add(ActivityClean,
-		fmt.Sprintf("%s：内存占用 %d%% → %d%%", rep.DisplayLabel(), rep.MemLoadBefore, rep.MemLoadAfter),
-		fmt.Sprintf("释放 %.0f MB，新增空闲 %+.0f MB，耗时 %.1f 毫秒", rep.FreedUsedMB, rep.FreedFreeZeroMB, ms))
+		fmt.Sprintf("%s：内存占用 %d%% → %d%%", stage1Rep.DisplayLabel(), stage1Rep.MemLoadBefore, stage1Rep.MemLoadAfter),
+		fmt.Sprintf("释放 %.0f MB，新增空闲 %+.0f MB，耗时 %.1f 毫秒", stage1Rep.FreedUsedMB, stage1Rep.FreedFreeZeroMB, ms))
+	if mergedStage2 {
+		g.recordStage2Activity(stage2Extra, stage2Comb, stage2Before, stage2After)
+	}
 }
 
 func (g *Governor) TriggerManualReap() (*ReapReport, error) {
@@ -1083,6 +1183,7 @@ func (g *Governor) handleDisplayTransition(displayOn bool) {
 			restoreKeys := filterRestorableForeground(snap, snap.ForegroundTree, blThrottleFg)
 			g.ledger.RestoreSubtree(restoreKeys)
 		}
+		g.wakeMaintenanceLoop()
 		g.notifyStateChange()
 		return
 	}
@@ -1916,122 +2017,233 @@ func computeEarliestDue(unfocusedSince map[ProcKey]time.Time, now time.Time, gra
 //     and periodic background process HouseKeeping sweep.
 //
 // Skips all work while the display is off for zero-wakeup battery discipline.
+func computeNextMaintenanceDelay(
+	now time.Time,
+	dispOff, paused, onBat, hasCaps, timerBoostActive bool,
+	pol config.Config,
+	lastTray, lastPB, lastISLC, lastCap, lastTimer, lastSlow, lastHK time.Time,
+) time.Duration {
+	if dispOff {
+		return 15 * time.Second
+	}
+	traySec := pol.TrayRefreshSeconds
+	if traySec < 1 {
+		traySec = 2
+	}
+	dueIn := func(last time.Time, interval time.Duration) time.Duration {
+		if last.IsZero() {
+			return interval
+		}
+		rem := interval - now.Sub(last)
+		if rem < 0 {
+			return 0
+		}
+		return rem
+	}
+
+	minDelay := dueIn(lastTray, time.Duration(traySec)*time.Second)
+	consider := func(d time.Duration) {
+		if d < minDelay {
+			minDelay = d
+		}
+	}
+
+	slowInt := acMaintenanceInterval
+	if onBat {
+		slowInt = dcMaintenanceInterval
+	}
+	consider(dueIn(lastSlow, slowInt))
+
+	if !paused {
+		if pol.EnableProBalance {
+			consider(dueIn(lastPB, proBalanceInterval))
+		}
+		if pol.EnableISLCGuard {
+			consider(dueIn(lastISLC, islcFastCheckInterval))
+		}
+		if pol.EnableGameTimerBoost || timerBoostActive {
+			consider(dueIn(lastTimer, gameTimerCheckInterval))
+		}
+		if hasCaps {
+			capInt := acCapEnforceInterval
+			if onBat {
+				capInt = dcCapEnforceInterval
+			}
+			consider(dueIn(lastCap, capInt))
+		}
+	} else if timerBoostActive {
+		consider(dueIn(lastTimer, gameTimerCheckInterval))
+	}
+
+	if pol.HouseKeepingIntervalSec > 0 {
+		consider(dueIn(lastHK, time.Duration(pol.HouseKeepingIntervalSec)*time.Second))
+	}
+
+	if minDelay < 250*time.Millisecond {
+		return 250 * time.Millisecond
+	}
+	if minDelay > 15*time.Second {
+		return 15 * time.Second
+	}
+	return minDelay
+}
+
 func (g *Governor) runPeriodicMaintenanceLoop() {
 	defer g.wg.Done()
 
-	nextFastTick := func() time.Duration {
+	nextDelay := func(now time.Time) time.Duration {
+		paused, _ := g.IsPaused()
+		hasCaps := g.extGuard != nil && g.extGuard.HasCapRules()
 		g.mu.Lock()
-		sec := g.policy.TrayRefreshSeconds
 		dispOff := g.powerState.DisplayState == winapi.DisplayStateOff
+		onBat := g.powerState.OnBattery || g.powerState.BatterySaverOn
+		pol := g.policy
+		tbActive := g.timerBoostActive
+		lastTray := g.lastTrayRefresh
+		lastPB := g.lastProBalance
+		lastISLC := g.lastISLCCheck
+		lastCap := g.lastCapEnforce
+		lastTimer := g.lastTimerBoostCheck
+		lastSlow := g.lastSlowMaint
+		lastHK := g.lastHouseKeeping
 		g.mu.Unlock()
-		if dispOff {
-			return 15 * time.Second
-		}
-		if sec < 1 {
-			sec = 2
-		}
-		return time.Duration(sec) * time.Second
+		return computeNextMaintenanceDelay(
+			now, dispOff, paused, onBat, hasCaps, tbActive, pol,
+			lastTray, lastPB, lastISLC, lastCap, lastTimer, lastSlow, lastHK,
+		)
 	}
 
-	timer := time.NewTimer(nextFastTick())
+	timer := time.NewTimer(nextDelay(time.Now()))
 	defer timer.Stop()
 
 	for {
+		wokenEarly := false
 		select {
 		case <-g.stopCh:
 			return
+		case <-g.maintWakeCh:
+			wokenEarly = true
+			if !timer.Stop() {
+				select {
+				case <-timer.C:
+				default:
+				}
+			}
 		case <-timer.C:
-			g.mu.Lock()
-			dispOff := g.powerState.DisplayState == winapi.DisplayStateOff
-			pol := g.policy
-			onBat := g.powerState.OnBattery || g.powerState.BatterySaverOn
-			lastSlow := g.lastSlowMaint
-			lastCap := g.lastCapEnforce
-			lastHK := g.lastHouseKeeping
-			lastPB := g.lastProBalance
-			lastISLCCheck := g.lastISLCCheck
-			g.mu.Unlock()
+		}
 
-			if !dispOff {
-				now := time.Now()
-				paused, _ := g.IsPaused()
+		g.mu.Lock()
+		dispOff := g.powerState.DisplayState == winapi.DisplayStateOff
+		pol := g.policy
+		onBat := g.powerState.OnBattery || g.powerState.BatterySaverOn
+		lastTray := g.lastTrayRefresh
+		lastTimer := g.lastTimerBoostCheck
+		tbActive := g.timerBoostActive
+		lastSlow := g.lastSlowMaint
+		lastCap := g.lastCapEnforce
+		lastHK := g.lastHouseKeeping
+		lastPB := g.lastProBalance
+		lastISLCCheck := g.lastISLCCheck
+		g.mu.Unlock()
+
+		now := time.Now()
+		if !dispOff {
+			paused, _ := g.IsPaused()
+
+			traySec := pol.TrayRefreshSeconds
+			if traySec < 1 {
+				traySec = 2
+			}
+			trayInt := time.Duration(traySec) * time.Second
+			if (!wokenEarly && lastTray.IsZero()) || (!lastTray.IsZero() && now.Sub(lastTray) >= trayInt) {
+				g.mu.Lock()
+				g.lastTrayRefresh = now
+				g.mu.Unlock()
 				g.notifyTrayRefresh()
 				g.checkFastThresholdTrigger()
-				g.reconcileGameTimerBoost(onBat, false, paused, pol.EnableGameTimerBoost)
+			}
 
-				// Fast 2-tier ISLC Standby bloat guard (checked every >= 2s instead of slow 10-20s tick).
-				if pol.EnableISLCGuard && !paused && (lastISLCCheck.IsZero() || now.Sub(lastISLCCheck) >= islcFastCheckInterval) {
+			if (pol.EnableGameTimerBoost && !paused) || tbActive {
+				if lastTimer.IsZero() || now.Sub(lastTimer) >= gameTimerCheckInterval || wokenEarly {
 					g.mu.Lock()
-					g.lastISLCCheck = now
+					g.lastTimerBoostCheck = now
 					g.mu.Unlock()
-					g.checkFastISLCGuard(now, onBat, pol)
+					g.reconcileGameTimerBoost(onBat, false, paused, pol.EnableGameTimerBoost)
 				}
+			}
 
-				needCap := g.extGuard != nil && g.extGuard.HasCapRules() && !paused
-				capDue := false
-				if needCap {
-					capInt := acCapEnforceInterval
-					if onBat {
-						capInt = dcCapEnforceInterval
-					}
-					capDue = lastCap.IsZero() || now.Sub(lastCap) >= capInt
+			// Fast 2-tier ISLC Standby bloat guard (checked on its own 2s cadence, independent of TrayRefreshSeconds).
+			if pol.EnableISLCGuard && !paused && (lastISLCCheck.IsZero() || now.Sub(lastISLCCheck) >= islcFastCheckInterval) {
+				g.mu.Lock()
+				g.lastISLCCheck = now
+				g.mu.Unlock()
+				g.checkFastISLCGuard(now, onBat, pol)
+			}
+
+			needCap := g.extGuard != nil && g.extGuard.HasCapRules() && !paused
+			capDue := false
+			if needCap {
+				capInt := acCapEnforceInterval
+				if onBat {
+					capInt = dcCapEnforceInterval
 				}
-				pbDue := pol.EnableProBalance && !paused && (lastPB.IsZero() || now.Sub(lastPB) >= proBalanceInterval)
+				capDue = lastCap.IsZero() || now.Sub(lastCap) >= capInt
+			}
+			pbDue := pol.EnableProBalance && !paused && (lastPB.IsZero() || now.Sub(lastPB) >= proBalanceInterval)
 
-				// Share a single lightweight Snapshotter.Capture(false) between ProBalance and ExtGuard caps.
-				if capDue || pbDue {
-					g.mu.Lock()
-					if capDue {
-						g.lastCapEnforce = now
+			// Share a single lightweight Snapshotter.Capture(false) between ProBalance and ExtGuard caps.
+			if capDue || pbDue {
+				g.mu.Lock()
+				if capDue {
+					g.lastCapEnforce = now
+				}
+				if pbDue {
+					g.lastProBalance = now
+				}
+				g.mu.Unlock()
+
+				if snap, err := g.snapshotter.Capture(false); err == nil {
+					if capDue && g.extGuard != nil {
+						res := g.extGuard.EnforcePersistentCaps(snap)
+						if res.NewlyCapped > 0 || res.Trimmed > 0 {
+							g.recordCapEnforcement(res)
+							g.notifyStateChange()
+						}
 					}
 					if pbDue {
-						g.lastProBalance = now
-					}
-					g.mu.Unlock()
-
-					if snap, err := g.snapshotter.Capture(false); err == nil {
-						if capDue && g.extGuard != nil {
-							res := g.extGuard.EnforcePersistentCaps(snap)
-							if res.NewlyCapped > 0 || res.Trimmed > 0 {
-								g.recordCapEnforcement(res)
-								g.notifyStateChange()
-							}
-						}
-						if pbDue {
-							g.runProBalanceTick(snap, now)
-						}
-					}
-				}
-
-				slowInterval := acMaintenanceInterval
-				if onBat {
-					slowInterval = dcMaintenanceInterval
-				}
-				if lastSlow.IsZero() || now.Sub(lastSlow) >= slowInterval {
-					g.mu.Lock()
-					g.lastSlowMaint = now
-					g.mu.Unlock()
-
-					_ = g.CurrentPowerState()
-					g.checkSlowAutoTriggers()
-				}
-
-				if pol.HouseKeepingIntervalSec > 0 {
-					hkInt := time.Duration(pol.HouseKeepingIntervalSec) * time.Second
-					if lastHK.IsZero() {
-						g.mu.Lock()
-						g.lastHouseKeeping = now
-						g.mu.Unlock()
-					} else if now.Sub(lastHK) >= hkInt {
-						g.mu.Lock()
-						g.lastHouseKeeping = now
-						g.mu.Unlock()
-						g.runHouseKeepingSweep()
+						g.runProBalanceTick(snap, now)
 					}
 				}
 			}
-			timer.Reset(nextFastTick())
+
+			slowInterval := acMaintenanceInterval
+			if onBat {
+				slowInterval = dcMaintenanceInterval
+			}
+			if lastSlow.IsZero() || now.Sub(lastSlow) >= slowInterval {
+				g.mu.Lock()
+				g.lastSlowMaint = now
+				g.mu.Unlock()
+
+				_ = g.CurrentPowerState()
+				g.checkSlowAutoTriggers()
+			}
+
+			if pol.HouseKeepingIntervalSec > 0 {
+				hkInt := time.Duration(pol.HouseKeepingIntervalSec) * time.Second
+				if lastHK.IsZero() {
+					g.mu.Lock()
+					g.lastHouseKeeping = now
+					g.mu.Unlock()
+				} else if now.Sub(lastHK) >= hkInt {
+					g.mu.Lock()
+					g.lastHouseKeeping = now
+					g.mu.Unlock()
+					g.runHouseKeepingSweep()
+				}
+			}
 		}
+		timer.Reset(nextDelay(time.Now()))
 	}
 }
 
@@ -2133,9 +2345,45 @@ func (g *Governor) checkFastISLCGuard(now time.Time, onBat bool, pol config.Conf
 	}
 }
 
+// proBalanceThresholds scales per-process CPU thresholds by logical core count so high-core
+// CPUs (16-32T) still catch multi-thread background hogs while 4-core CPUs don't false-trigger on idle systems.
+func proBalanceThresholds(numCPU int) (hogPct, soloHogPct, releasePct float64) {
+	if numCPU <= 0 {
+		numCPU = runtime.NumCPU()
+	}
+	if numCPU < 1 {
+		numCPU = 1
+	}
+	oneCore := 100.0 / float64(numCPU)
+	hogPct = oneCore
+	if hogPct > proBalanceHogCPUPct {
+		hogPct = proBalanceHogCPUPct
+	}
+	if hogPct < 6.0 {
+		hogPct = 6.0
+	}
+
+	soloHogPct = 2.0 * oneCore
+	if soloHogPct < proBalanceSoloHogCPUPct {
+		soloHogPct = proBalanceSoloHogCPUPct
+	}
+	if soloHogPct > 40.0 {
+		soloHogPct = 40.0
+	}
+
+	releasePct = hogPct * 0.45
+	if releasePct > proBalanceReleaseCPUPct {
+		releasePct = proBalanceReleaseCPUPct
+	}
+	if releasePct < 2.0 {
+		releasePct = 2.0
+	}
+	return hogPct, soloHogPct, releasePct
+}
+
 // runProBalanceTick dynamically detects CPU contention and immediately restrains non-exempt
 // high-CPU background processes (0s grace, even when ACBackgroundEco is off), automatically
-// restoring them once their CPU usage settles.
+// restoring them once their CPU usage settles while honoring EcoCPUCeilingPct and regular grace rules.
 func (g *Governor) runProBalanceTick(snap *SystemSnapshot, now time.Time) {
 	if snap == nil || !snap.HasCPUSample {
 		return
@@ -2148,6 +2396,9 @@ func (g *Governor) runProBalanceTick(snap *SystemSnapshot, now time.Time) {
 	if stopped || !pol.EnableProBalance {
 		return
 	}
+
+	grace := g.CurrentGraceDuration()
+	hogPct, soloHogPct, releasePct := proBalanceThresholds(snap.NumCPU)
 
 	totalCPU := 0.0
 	for _, p := range snap.Procs {
@@ -2177,14 +2428,39 @@ func (g *Governor) runProBalanceTick(snap *SystemSnapshot, now time.Time) {
 			}
 			continue
 		}
-		if p.CPUPercent < proBalanceReleaseCPUPct && totalCPU < proBalanceSystemCPUPct {
+		// If user configured EcoCPUCeilingPct > 0 to protect busy background builds/renders,
+		// immediately release any restrained process above that ceiling.
+		if pol.EcoCPUCeilingPct > 0 && p.CPUPercent >= pol.EcoCPUCeilingPct {
+			delete(g.proBalanceActive, k)
+			if !p.IsBlacklisted {
+				toRelease = append(toRelease, k)
+			}
+			continue
+		}
+
+		calmQuiet := p.CPUPercent < releasePct && totalCPU < proBalanceSystemCPUPct
+		busyIdle := p.CPUPercent < proBalanceBusyIdleCPUPct && totalCPU < proBalanceBusyIdleMaxTotal
+		if calmQuiet || busyIdle {
+			reqQuietDur := proBalanceReleaseQuietDur
+			if !calmQuiet {
+				reqQuietDur = proBalanceBusyIdleQuietDur
+			}
 			if st.quietSince.IsZero() {
 				st.quietSince = now
 				g.proBalanceActive[k] = st
-			} else if now.Sub(st.quietSince) >= proBalanceReleaseQuietDur {
+			} else if now.Sub(st.quietSince) >= reqQuietDur {
 				delete(g.proBalanceActive, k)
-				// Only restore if regular EcoQoS/Blacklist shouldn't keep it dyed.
-				if !p.IsBlacklisted && !onBat && !pol.ACBackgroundEco {
+				// Only keep dyed if regular EcoQoS/Blacklist genuinely qualifies right now
+				// (including having satisfied regular grace period and EcoCPUCeilingPct).
+				keepDyed := p.IsBlacklisted
+				if !keepDyed && (onBat || pol.ACBackgroundEco) && canDyeProcessByCPU(snap, p, pol.EcoCPUCeilingPct) {
+					if since, tracked := g.unfocusedSince[k]; tracked {
+						keepDyed = now.Sub(since) >= grace
+					} else {
+						keepDyed = now.Sub(st.restrainedAt) >= grace
+					}
+				}
+				if !keepDyed {
 					toRelease = append(toRelease, k)
 				}
 			}
@@ -2194,9 +2470,12 @@ func (g *Governor) runProBalanceTick(snap *SystemSnapshot, now time.Time) {
 		}
 	}
 
-	// Identify new background CPU hogs during contention or solo runaway spikes.
+	// Identify new background CPU hogs during contention or multi-core runaway spikes.
 	for _, p := range snap.Procs {
 		if p.ExemptReason != ExemptNone || p.IsBlacklisted {
+			continue
+		}
+		if pol.EcoCPUCeilingPct > 0 && p.CPUPercent >= pol.EcoCPUCeilingPct {
 			continue
 		}
 		if _, already := g.proBalanceActive[p.Key]; already {
@@ -2205,8 +2484,8 @@ func (g *Governor) runProBalanceTick(snap *SystemSnapshot, now time.Time) {
 		if g.ledger.IsDyed(p.Key) {
 			continue
 		}
-		hog := (totalCPU >= proBalanceSystemCPUPct && p.CPUPercent >= proBalanceHogCPUPct) ||
-			p.CPUPercent >= proBalanceSoloHogCPUPct
+		hog := (totalCPU >= proBalanceSystemCPUPct && p.CPUPercent >= hogPct) ||
+			(totalCPU >= proBalanceSoloTotalMinPct && p.CPUPercent >= soloHogPct)
 		if hog {
 			toRestrain = append(toRestrain, p)
 		}

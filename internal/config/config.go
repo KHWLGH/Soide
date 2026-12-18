@@ -38,7 +38,7 @@ func DefaultCleanAreas() CleanAreas {
 		ModifiedFileCache: false,
 		StandbyLow:        true,
 		StandbyAll:        false,
-		ModifiedList:      false,
+		ModifiedList:      true,
 		RegistryCache:     true,
 		CombinePages:      true,
 	}

@@ -88,6 +88,7 @@ type capWinAPIOps struct {
 	openQuota      func(pid uint32, createTime int64) (uintptr, error)
 	closeHandle    func(h uintptr)
 	getWSQuota     func(h uintptr) (uintptr, uintptr, uint32, error)
+	queryWSBytes   func(h uintptr) (uintptr, error)
 	hardCapWS      func(h uintptr, maxBytes uintptr) error
 	restoreWSQuota func(h uintptr, origMin, origMax uintptr, origFlags uint32) error
 	emptyWS        func(h uintptr) error
@@ -121,6 +122,7 @@ func (g *ExtGuard) ops() capWinAPIOps {
 		openQuota:      winapi.OpenVerifiedQuotaProcess,
 		closeHandle:    winapi.CloseHandle,
 		getWSQuota:     winapi.GetProcessWorkingSetQuota,
+		queryWSBytes:   winapi.QueryProcessWorkingSetBytes,
 		hardCapWS:      winapi.HardCapProcessWorkingSet,
 		restoreWSQuota: winapi.RestoreProcessWorkingSetQuota,
 		emptyWS:        winapi.EmptyProcessWorkingSet,
@@ -509,6 +511,11 @@ func (g *ExtGuard) applyPIDCapLocked(
 	}
 
 	lastTrim := existing.lastTrim
+	if currentPrivWSMB <= 0 && forceTrimIfOver && ops.queryWSBytes != nil {
+		if wsBytes, wsErr := ops.queryWSBytes(hProc); wsErr == nil && wsBytes > 0 {
+			currentPrivWSMB = float64(wsBytes) / (1024 * 1024)
+		}
+	}
 	overBudget := currentPrivWSMB > float64(pidCapMB)*1.05
 	if overBudget && (forceTrimIfOver || lastTrim.IsZero() || now.Sub(lastTrim) >= activeTrimCooldown) {
 		// Trim only the excess pages down to 90% of pidCapMB via a brief hard-cap dip instead of
@@ -733,8 +740,10 @@ func (g *ExtGuard) EnforcePersistentCaps(snap *SystemSnapshot) CapEnforcementSum
 		}
 		rulePat := ""
 		if _, ok := rules[p.LowerName]; ok {
+			// Exact per-process cap rules remain active even if the process is CPU-whitelisted.
 			rulePat = p.LowerName
-		} else {
+		} else if p.ExemptReason != ExemptCustomWhitelist {
+			// User-whitelisted processes are exempt from broad wildcard memory cap rules.
 			for _, wp := range wildRules {
 				if config.MatchProcessPattern(wp, p.LowerName) {
 					rulePat = wp

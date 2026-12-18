@@ -30,8 +30,8 @@ type topProcSummary struct {
 	CanMutate   bool
 }
 
-func shouldIgnoreFlyoutBlurDismiss(openedAt, now time.Time) bool {
-	return !openedAt.IsZero() && now.Sub(openedAt) < flyoutOpenGraceWindow
+func shouldIgnoreFlyoutBlurDismiss(openedAt, now time.Time, fgIsTrayBounce bool) bool {
+	return fgIsTrayBounce && !openedAt.IsZero() && now.Sub(openedAt) < flyoutOpenGraceWindow
 }
 
 func shouldSwallowTrayReopenBounce(dismissedByBlur bool, hiddenAt, now time.Time) bool {
@@ -105,6 +105,9 @@ func (s *Shell) ToggleTrayFlyout() {
 	s.flyoutCleanMenuOpen = false
 	s.flyoutPolicyMenuOpen = false
 	s.flyoutPauseMenuOpen = false
+	// Synchronously refresh ultra-fast (<0.2ms) memory/power/cache counters before Show()
+	// so reused flyouts never flash stale RAM % or power status while Top-3 processes load async.
+	s.syncFastFlyoutTelemetry()
 	s.refreshFlyoutDataAsync()
 
 	if existing != nil {
@@ -145,8 +148,15 @@ func (s *Shell) ToggleTrayFlyout() {
 			return
 		}
 		e.PreventDefault()
-		// Guard against spurious Windows 11 taskbar/overflow WA_INACTIVE bounces during initial show.
-		if s.flyoutVisible.Load() && shouldIgnoreFlyoutBlurDismiss(s.flyoutOpenedAt, time.Now()) {
+		// Guard only against spurious Windows 11 taskbar/overflow WA_INACTIVE bounces during initial show;
+		// intentional Escape or clicking another application window closes the flyout immediately.
+		isTrayBounce := false
+		if s.flyoutBlurCheckHook != nil {
+			isTrayBounce = s.flyoutBlurCheckHook()
+		} else {
+			isTrayBounce = winapi.IsForegroundTaskbarOrOverflow()
+		}
+		if s.flyoutVisible.Load() && shouldIgnoreFlyoutBlurDismiss(s.flyoutOpenedAt, time.Now(), isTrayBounce) {
 			fly.Show()
 			fly.Focus()
 			return
@@ -251,6 +261,24 @@ func (s *Shell) invalidateFlyout() {
 	s.mu.Unlock()
 	if f != nil && !f.IsDestroyed() {
 		f.Invalidate()
+	}
+}
+
+func (s *Shell) syncFastFlyoutTelemetry() {
+	if ms, err := winapi.QueryGlobalMemoryStatus(); err == nil {
+		s.memStatus = ms
+	}
+	if ml, err := winapi.QueryMemoryListInfo(); err == nil {
+		s.memList = ml
+	}
+	s.powerSnap = s.gov.CachedPowerState()
+	s.overlayMode = s.gov.CurrentOverlayMode()
+	s.dyedCount = s.ledger.DyedCount()
+	s.cappedCount = s.extGuard.ActiveCapCount()
+	s.lastReport = s.gov.LastReapReport()
+	if wslRun, wslBytes, wslAt := s.snapshotter.LastWSLState(); !wslAt.IsZero() {
+		s.wslAlive = wslRun
+		s.wslResidentMB = float64(wslBytes) / (1024 * 1024)
 	}
 }
 

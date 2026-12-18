@@ -167,7 +167,7 @@ func (s *Shell) renderSettingsTab(c *ui.Context) {
 				ui.Divider(c)
 
 				traySec := float64(s.cfg.TrayRefreshSeconds)
-				settingSliderRow(c, "托盘读数刷新频率", "同时控制高内存阈值响应速度（息屏自动冻结）", fmt.Sprintf("%d 秒", s.cfg.TrayRefreshSeconds), &traySec, 1, 30, 1, func() {
+				settingSliderRow(c, "托盘读数刷新频率", "控制托盘图标与高内存阈值检测频率（不影响抗卡顿守护响应，息屏自动冻结）", fmt.Sprintf("%d 秒", s.cfg.TrayRefreshSeconds), &traySec, 1, 30, 1, func() {
 					s.cfg.TrayRefreshSeconds = int(traySec)
 					dirtyDebounced = true
 				})
@@ -537,7 +537,7 @@ func (s *Shell) renderSettingsTab(c *ui.Context) {
 					)
 					ui.Divider(c)
 					compactTogglePair(c,
-						"待写入内存页", &s.cfg.CleanAreas.ModifiedList,
+						"待写入内存页（后台异步）", &s.cfg.CleanAreas.ModifiedList,
 						"注册表缓存", &s.cfg.CleanAreas.RegistryCache,
 						&dirty,
 					)

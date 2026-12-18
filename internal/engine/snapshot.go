@@ -72,6 +72,7 @@ type ProcEntry struct {
 type SystemSnapshot struct {
 	TakenAt          time.Time
 	HasCPUSample     bool
+	NumCPU           int
 	ForegroundPID    uint32
 	Procs            map[uint32]*ProcEntry
 	AliveKeys        map[ProcKey]struct{}
@@ -326,6 +327,22 @@ type Snapshotter struct {
 	querySystemProcessBuf func([]byte) ([]byte, error)
 	queryAudioPIDs        func(staleAfter, maxAge time.Duration) map[uint32]struct{}
 	queryForegroundPID    func() uint32
+
+	wslMu           sync.Mutex
+	lastWSLRunning  bool
+	lastWSLBytes    int64
+	lastWSLSampleAt time.Time
+}
+
+// LastWSLState returns the most recently observed WSL2 presence and resident byte count
+// from any Snapshotter.Capture pass without blocking on Snapshotter's capture mutex.
+func (s *Snapshotter) LastWSLState() (running bool, privBytes int64, takenAt time.Time) {
+	s.wslMu.Lock()
+	running = s.lastWSLRunning
+	privBytes = s.lastWSLBytes
+	takenAt = s.lastWSLSampleAt
+	s.wslMu.Unlock()
+	return running, privBytes, takenAt
 }
 
 func NewSnapshotter() *Snapshotter {
@@ -524,6 +541,7 @@ func (s *Snapshotter) Capture(includeAudio bool) (*SystemSnapshot, error) {
 	snap := &SystemSnapshot{
 		TakenAt:          now,
 		HasCPUSample:     s.hasEverDiff || advanceWindow,
+		NumCPU:           int(s.numCPU),
 		ForegroundPID:    fgPID,
 		Procs:            make(map[uint32]*ProcEntry, 256),
 		AliveKeys:        make(map[ProcKey]struct{}, 256),
@@ -677,6 +695,11 @@ func (s *Snapshotter) Capture(includeAudio bool) (*SystemSnapshot, error) {
 		snap.WSLRunning = true
 		snap.WSLPrivateBytes = vmmemGenericBytes
 	}
+	s.wslMu.Lock()
+	s.lastWSLRunning = snap.WSLRunning
+	s.lastWSLBytes = snap.WSLPrivateBytes
+	s.lastWSLSampleAt = now
+	s.wslMu.Unlock()
 
 	for pid, entry := range snap.Procs {
 		parent, ok := snap.Procs[entry.ParentPID]

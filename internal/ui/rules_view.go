@@ -1088,12 +1088,11 @@ func (s *Shell) renderMemoryCapsRulePane(c *ui.Context) {
 		})
 	})
 
+	var liftAction func()
 	if removeName != "" {
-		if s.asyncConfigCommit {
-			rn := removeName
-			go s.extGuard.LiftCapsByName(rn)
-		} else {
-			s.extGuard.LiftCapsByName(removeName)
+		rn := removeName
+		liftAction = func() {
+			s.extGuard.LiftCapsByName(rn)
 		}
 		delete(s.cfg.ProcessMemoryCapsMB, removeName)
 		dirty = true
@@ -1101,11 +1100,9 @@ func (s *Shell) renderMemoryCapsRulePane(c *ui.Context) {
 	}
 
 	if dirty {
-		if s.commitConfig(0, false, func(msg string) { c.Toast(msg) }) && toastMsg != "" {
+		if s.commitConfigWithActions(0, false, false, true, func(msg string) { c.Toast(msg) }, liftAction) && toastMsg != "" {
 			c.Toast(toastMsg)
 		}
-		s.refreshRuleMatchCacheAsync()
-		s.cappedCount = s.extGuard.ActiveCapCount()
 	} else if toastMsg != "" {
 		c.Toast(toastMsg)
 	}

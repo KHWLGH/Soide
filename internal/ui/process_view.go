@@ -538,7 +538,7 @@ func (s *Shell) executeRowAction(act pendingRowAction) {
 			s.cfg.ProcessMemoryCapsMB = make(map[string]int)
 		}
 		s.cfg.ProcessMemoryCapsMB[row.LowerName] = act.capMB
-		savedOK := s.commitConfig(0, false, nil)
+		savedOK := s.commitConfigWithActions(0, false, true, false, nil)
 		if savedOK {
 			if s.asyncConfigCommit {
 				s.pendingToast = fmt.Sprintf("已限制 %s 最大内存为 %d MB", row.Name, act.capMB)
@@ -553,7 +553,6 @@ func (s *Shell) executeRowAction(act pendingRowAction) {
 				}
 			}
 		}
-		s.rebuildProcessRowsAsync()
 
 	case rowActionLiftCap:
 		var matchedPats []string
@@ -563,52 +562,40 @@ func (s *Shell) executeRowAction(act pendingRowAction) {
 			}
 		}
 		sort.Strings(matchedPats)
+		var liftAction func()
 		if len(matchedPats) == 0 {
-			if s.asyncConfigCommit {
-				name := row.LowerName
-				go s.extGuard.LiftCapsByName(name)
-			} else {
-				s.extGuard.LiftCapsByName(row.LowerName)
+			name := row.LowerName
+			liftAction = func() {
+				s.extGuard.LiftCapsByName(name)
 			}
 		} else {
 			for _, pat := range matchedPats {
 				delete(s.cfg.ProcessMemoryCapsMB, pat)
 			}
-			if s.asyncConfigCommit {
-				patsCopy := append([]string(nil), matchedPats...)
-				go func() {
-					for _, pat := range patsCopy {
-						s.extGuard.LiftCapsByName(pat)
-					}
-				}()
-			} else {
-				for _, pat := range matchedPats {
+			patsCopy := append([]string(nil), matchedPats...)
+			liftAction = func() {
+				for _, pat := range patsCopy {
 					s.extGuard.LiftCapsByName(pat)
 				}
 			}
 		}
-		if s.commitConfig(0, false, nil) {
+		if s.commitConfigWithActions(0, false, true, false, nil, liftAction) {
 			if len(matchedPats) == 1 && matchedPats[0] != row.LowerName {
 				s.pendingToast = fmt.Sprintf("已取消 %s 的内存限额（规则 %s）", row.Name, matchedPats[0])
 			} else {
 				s.pendingToast = fmt.Sprintf("已取消 %s 的内存限额", row.Name)
 			}
 		}
-		s.rebuildProcessRowsAsync()
 
 	case rowActionAddWhitelist:
 		s.cfg.AddWhitelistRule(row.LowerName, "")
 		s.exclusionsEdit = s.cfg.ExclusionsCSV()
-		if s.asyncConfigCommit {
-			k := row.Key
-			go s.ledger.RestoreProcess(k)
-		} else {
-			s.ledger.RestoreProcess(row.Key)
-		}
-		if s.commitConfig(0, false, nil) {
+		k := row.Key
+		if s.commitConfigWithActions(0, false, true, false, nil, func() {
+			s.ledger.RestoreProcess(k)
+		}) {
 			s.pendingToast = fmt.Sprintf("已将 %s 加入白名单", row.Name)
 		}
-		s.rebuildProcessRowsAsync()
 
 	case rowActionRemoveWhitelist:
 		targetPat := row.LowerName
@@ -617,18 +604,16 @@ func (s *Shell) executeRowAction(act pendingRowAction) {
 		}
 		s.cfg.RemoveWhitelistRule(targetPat)
 		s.exclusionsEdit = s.cfg.ExclusionsCSV()
-		if s.commitConfig(0, false, nil) {
+		if s.commitConfigWithActions(0, false, true, false, nil) {
 			s.pendingToast = fmt.Sprintf("已将 %s 移出白名单", targetPat)
 		}
-		s.rebuildProcessRowsAsync()
 
 	case rowActionAddBlacklist:
 		s.cfg.AddBlacklistRule(row.LowerName, "")
 		s.exclusionsEdit = s.cfg.ExclusionsCSV()
-		if s.commitConfig(0, false, nil) {
+		if s.commitConfigWithActions(0, false, true, false, nil) {
 			s.pendingToast = fmt.Sprintf("已将 %s 加入黑名单（强制节能）", row.Name)
 		}
-		s.rebuildProcessRowsAsync()
 
 	case rowActionRemoveBlacklist:
 		targetPat := row.LowerName
@@ -636,16 +621,12 @@ func (s *Shell) executeRowAction(act pendingRowAction) {
 			targetPat = row.MatchedRule
 		}
 		s.cfg.RemoveBlacklistRule(targetPat)
-		if s.asyncConfigCommit {
-			k := row.Key
-			go s.ledger.RestoreProcess(k)
-		} else {
-			s.ledger.RestoreProcess(row.Key)
-		}
-		if s.commitConfig(0, false, nil) {
+		k := row.Key
+		if s.commitConfigWithActions(0, false, true, false, nil, func() {
+			s.ledger.RestoreProcess(k)
+		}) {
 			s.pendingToast = fmt.Sprintf("已将 %s 移出黑名单", targetPat)
 		}
-		s.rebuildProcessRowsAsync()
 
 	case rowActionReliefWSL:
 		s.TriggerWSLReliefAsync()

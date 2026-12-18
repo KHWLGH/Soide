@@ -1336,11 +1336,15 @@ func TestAboutRepoStarAndUpdateCheckFlow(t *testing.T) {
 
 func TestFlyoutOpenGraceAndOverflowCloseBounceGuards(t *testing.T) {
 	t0 := time.Now()
-	// Spurious WA_INACTIVE within 280ms of opening must be blocked.
-	if !shouldIgnoreFlyoutBlurDismiss(t0, t0.Add(120*time.Millisecond)) {
-		t.Fatal("expected blur dismiss within 280ms open grace to be ignored")
+	// Spurious taskbar/overflow WA_INACTIVE within 280ms of opening must be blocked.
+	if !shouldIgnoreFlyoutBlurDismiss(t0, t0.Add(120*time.Millisecond), true) {
+		t.Fatal("expected tray-bounce blur dismiss within 280ms open grace to be ignored")
 	}
-	if shouldIgnoreFlyoutBlurDismiss(t0, t0.Add(320*time.Millisecond)) {
+	// Intentional Escape or clicking another app window (fgIsTrayBounce=false) must close immediately even at 50ms.
+	if shouldIgnoreFlyoutBlurDismiss(t0, t0.Add(50*time.Millisecond), false) {
+		t.Fatal("intentional non-tray dismiss must NOT be blocked during 280ms grace")
+	}
+	if shouldIgnoreFlyoutBlurDismiss(t0, t0.Add(320*time.Millisecond), true) {
 		t.Fatal("expected blur dismiss after 280ms open grace to proceed")
 	}
 
@@ -1443,5 +1447,75 @@ func TestVirtualizedViewsVibrancyAndSmoothnessControlsRender(t *testing.T) {
 	logTT.Frame()
 	if s.logCacheVer != ver1 || len(s.logCachedFiltered) != 1 {
 		t.Fatalf("log filtered cache not reused: ver=%d len=%d", s.logCacheVer, len(s.logCachedFiltered))
+	}
+}
+
+func TestShellOverlayDefaultWSLTelemetryScopedAndSerializedCommitActions(t *testing.T) {
+	cfg := config.Default()
+	s := newTestShell(t, cfg)
+
+	// 1. Default overlayMode starts at 1 (Balanced), not 0 (Best Power Efficiency).
+	if s.overlayMode != 1 {
+		t.Fatalf("initial s.overlayMode = %d, want 1 (Balanced)", s.overlayMode)
+	}
+
+	// 2. Scoped telemetry with includeProcessSnap=false still propagates WSL2 state into Shell.
+	sample := telemetrySample{
+		takenAt:       time.Now(),
+		overlayMode:   2,
+		hasWSLState:   true,
+		wslAlive:      true,
+		wslResidentMB: 1536,
+	}
+	s.applyTelemetrySample(sample, false, false)
+	if !s.wslAlive || s.wslResidentMB != 1536 || s.overlayMode != 2 {
+		t.Fatalf("applyTelemetrySample without snap failed to update WSL2/overlay: alive=%v mb=%.0f overlay=%d",
+			s.wslAlive, s.wslResidentMB, s.overlayMode)
+	}
+
+	// 3. Stage 1 toast indicates when Stage 2 async reclamation is still pending.
+	toast := formatReapToast(&engine.ReapReport{
+		Trigger:               engine.TriggerManual,
+		MemLoadBefore:         75,
+		MemLoadAfter:          68,
+		FreedUsedMB:           512,
+		AsyncPostCleanPending: true,
+	})
+	if !strings.Contains(toast, "后台深度回收中") {
+		t.Fatalf("expected pending Stage 2 indicator in toast, got %q", toast)
+	}
+
+	// 4. commitConfigWithActions executes queued actions strictly BEFORE Save & ApplyPolicy.
+	s.asyncConfigCommit = true
+	var seq []string
+	var seqMu sync.Mutex
+	doneCh := make(chan struct{}, 1)
+	s.configCommitHook = func(c config.Config) error {
+		seqMu.Lock()
+		seq = append(seq, "save")
+		seqMu.Unlock()
+		return nil
+	}
+	s.uiRunner = func(fn func()) {
+		fn()
+		select {
+		case doneCh <- struct{}{}:
+		default:
+		}
+	}
+	s.commitConfigWithActions(0, false, false, false, nil, func() {
+		seqMu.Lock()
+		seq = append(seq, "lift")
+		seqMu.Unlock()
+	})
+	select {
+	case <-doneCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for serialized commitConfigWithActions")
+	}
+	seqMu.Lock()
+	defer seqMu.Unlock()
+	if len(seq) != 2 || seq[0] != "lift" || seq[1] != "save" {
+		t.Fatalf("commitConfigWithActions ran out of order: %v, want [lift save]", seq)
 	}
 }

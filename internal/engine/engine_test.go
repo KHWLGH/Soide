@@ -2411,3 +2411,409 @@ func TestExtGuardSmartTrimAvoidsZeroWipeAndGameTimerBoostRollback(t *testing.T) 
 		t.Fatalf("expected Governor.Stop() to release active timer boost, calls=%v", setCalls)
 	}
 }
+
+func TestTwoStagePostCleanRunIDOrderingCoalescingAndModifiedListFlag(t *testing.T) {
+	snap := NewSnapshotter()
+	snap.queryForegroundPID = func() uint32 { return 0 }
+	snap.queryAudioPIDs = func(staleAfter, maxAge time.Duration) map[uint32]struct{} { return nil }
+	snap.querySystemProcessBuf = func(buf []byte) ([]byte, error) {
+		raw, names := buildSynthSysProcBuf([]synthProcSpec{
+			{pid: 9101, sessionID: 1, createTime: 100, name: "app.exe", privWS: 80 << 20},
+		})
+		runtime.KeepAlive(names)
+		return raw, nil
+	}
+	led := NewLedger()
+	reap := NewReaper(snap, led)
+	cfg := config.Default()
+	gov := NewGovernor(snap, led, reap, nil, cfg, nil)
+
+	// 1. Out-of-order Stage 2 completion BEFORE recordReport(rep) must stash by RunID and merge cleanly;
+	//    stale Stage 2 from RunID=1 arriving after RunID=2 must NOT overwrite RunID=2.
+	gov.handleAsyncPostCleanDone(PostCleanUpdate{
+		RunID:           10,
+		ModifiedFlushed: true,
+		CombinedMB:      48,
+		MemLoadAfter:    58,
+		UsedAfterMB:     6000,
+		FreedUsedMB:     500,
+	})
+	rep10 := &ReapReport{
+		RunID:                 10,
+		Trigger:               TriggerManual,
+		AsyncPostCleanPending: true,
+		MemLoadBefore:         70,
+		MemLoadAfter:          66,
+		UsedBeforeMB:          6500,
+		UsedAfterMB:           6300,
+		FreedUsedMB:           200,
+	}
+	gov.recordReport(rep10)
+	got10 := gov.LastReapReport()
+	if got10 == nil || got10.RunID != 10 || got10.MemLoadAfter != 58 || got10.CombinedMB != 48 || !got10.ModifiedFlushed || got10.AsyncPostCleanPending {
+		t.Fatalf("stashed Stage 2 did not merge into recordReport(RunID=10): %+v", got10)
+	}
+	_, sessFreed := gov.SessionStats()
+	if sessFreed != 500 {
+		t.Fatalf("sessionFreedMB after merged Stage 2 = %.1f, want 500", sessFreed)
+	}
+
+	rep11 := &ReapReport{
+		RunID:         11,
+		Trigger:       TriggerManual,
+		MemLoadBefore: 60,
+		MemLoadAfter:  56,
+		UsedBeforeMB:  6000,
+		UsedAfterMB:   5800,
+		FreedUsedMB:   200,
+	}
+	gov.recordReport(rep11)
+	// Stale Stage 2 from RunID=10 arrives late -> must be ignored so RunID=11 is untouched.
+	gov.handleAsyncPostCleanDone(PostCleanUpdate{
+		RunID:        10,
+		MemLoadAfter: 99,
+		UsedAfterMB:  9999,
+		FreedUsedMB:  999,
+	})
+	got11 := gov.LastReapReport()
+	if got11 == nil || got11.RunID != 11 || got11.MemLoadAfter != 56 {
+		t.Fatalf("stale Stage 2 corrupted newer RunID=11 report: %+v", got11)
+	}
+
+	// 2. ModifiedList == false MUST be respected on TriggerManual (no surprise MemoryFlushModifiedList).
+	var mu sync.Mutex
+	var memCmds []uint32
+	var activeCombine atomic.Int32
+	var maxConcurrentCombine atomic.Int32
+	var combineCount atomic.Int32
+	gate := make(chan struct{})
+	gateEntered := make(chan struct{}, 1)
+
+	reap.winOps = &reaperWinAPIOps{
+		openVerified:     func(pid uint32, ct int64) (uintptr, error) { return uintptr(pid), nil },
+		closeHandle:      func(h uintptr) {},
+		emptyWS:          func(h uintptr) error { return nil },
+		softTrimWS:       func(h uintptr, targetMaxBytes uintptr) error { return nil },
+		getForegroundPID: func() uint32 { return 0 },
+		queryGlobalMem: func() (winapi.MemoryStatusEx, error) {
+			return winapi.MemoryStatusEx{MemoryLoad: 65, TotalPhys: 16 << 30, AvailPhys: 5600 << 20}, nil
+		},
+		queryMemList: func() (winapi.SystemMemoryListInformation, error) {
+			return winapi.SystemMemoryListInformation{FreePageCount: 100000}, nil
+		},
+		execMemList: func(cmd uint32) error {
+			mu.Lock()
+			memCmds = append(memCmds, cmd)
+			mu.Unlock()
+			return nil
+		},
+		trimSysFileCache:  func() error { return nil },
+		flushModFileCache: func() (int, error) { return 0, nil },
+		flushRegCache:     func() error { return nil },
+		combinePages: func() (uintptr, error) {
+			cur := activeCombine.Add(1)
+			for {
+				prev := maxConcurrentCombine.Load()
+				if cur <= prev || maxConcurrentCombine.CompareAndSwap(prev, cur) {
+					break
+				}
+			}
+			n := combineCount.Add(1)
+			if n == 1 {
+				select {
+				case gateEntered <- struct{}{}:
+				default:
+				}
+				<-gate
+			}
+			activeCombine.Add(-1)
+			return 4096, nil
+		},
+	}
+
+	noModAreas := config.DefaultCleanAreas()
+	noModAreas.ModifiedList = false
+	reap.SetCleanAreas(noModAreas)
+
+	r1, err := reap.Reap(TriggerManual, false)
+	if err != nil || r1 == nil || !r1.AsyncPostCleanPending {
+		t.Fatalf("first manual reap failed: rep=%+v err=%v", r1, err)
+	}
+	<-gateEntered
+
+	// Back-to-back manual reap while Stage 2 #1 is blocked in combinePages -> must coalesce, NOT drop!
+	r2, err := reap.Reap(TriggerManual, false)
+	if err != nil || r2 == nil || !r2.AsyncPostCleanPending {
+		t.Fatalf("second manual reap failed: rep=%+v err=%v", r2, err)
+	}
+	close(gate)
+	reap.WaitAsyncPostClean(3 * time.Second)
+
+	if combineCount.Load() != 2 {
+		t.Fatalf("coalesced back-to-back Stage 2 combinePages count = %d, want 2", combineCount.Load())
+	}
+	if maxConcurrentCombine.Load() > 1 {
+		t.Fatalf("combinePages overlapped concurrently: max=%d", maxConcurrentCombine.Load())
+	}
+	mu.Lock()
+	for _, cmd := range memCmds {
+		if cmd == winapi.MemoryFlushModifiedList {
+			t.Fatalf("TriggerManual flushed ModifiedList despite areas.ModifiedList=false: cmds=%v", memCmds)
+		}
+	}
+	mu.Unlock()
+
+	// 3. Deep Clean while Stage 2 is running must serialize and never overlap combinePages.
+	gate2 := make(chan struct{})
+	gate2Entered := make(chan struct{}, 1)
+	combineCount.Store(0)
+	maxConcurrentCombine.Store(0)
+	reap.winOps.combinePages = func() (uintptr, error) {
+		cur := activeCombine.Add(1)
+		for {
+			prev := maxConcurrentCombine.Load()
+			if cur <= prev || maxConcurrentCombine.CompareAndSwap(prev, cur) {
+				break
+			}
+		}
+		n := combineCount.Add(1)
+		if n == 1 {
+			select {
+			case gate2Entered <- struct{}{}:
+			default:
+			}
+			<-gate2
+		}
+		activeCombine.Add(-1)
+		return 4096, nil
+	}
+	if _, err := reap.Reap(TriggerManual, false); err != nil {
+		t.Fatalf("manual reap before deep clean failed: %v", err)
+	}
+	<-gate2Entered
+	deepDone := make(chan error, 1)
+	go func() {
+		_, err := reap.Reap(TriggerDeepClean, false)
+		deepDone <- err
+	}()
+	time.Sleep(40 * time.Millisecond)
+	close(gate2)
+	if err := <-deepDone; err != nil {
+		t.Fatalf("deep clean failed: %v", err)
+	}
+	if maxConcurrentCombine.Load() > 1 {
+		t.Fatalf("DeepClean overlapped with Stage 2 combinePages: max=%d", maxConcurrentCombine.Load())
+	}
+}
+
+func TestMaintenanceDelayDecoupledFromTrayRefreshSeconds(t *testing.T) {
+	now := time.Now()
+	pol := config.Default()
+	pol.TrayRefreshSeconds = 30
+	pol.EnableProBalance = true
+	pol.EnableISLCGuard = false
+	pol.EnableGameTimerBoost = false
+	pol.HouseKeepingIntervalSec = 60
+
+	// Even with TrayRefreshSeconds=30s, ProBalance (2s) must wake every 2s.
+	d := computeNextMaintenanceDelay(now, false, false, false, false, false, pol, now, now, now, now, now, now, now)
+	if d != proBalanceInterval {
+		t.Fatalf("with ProBalance enabled & TrayRefreshSeconds=30, delay=%v, want %v", d, proBalanceInterval)
+	}
+
+	// With ProBalance off and ISLC on, ISLC (2s) must wake every 2s.
+	pol.EnableProBalance = false
+	pol.EnableISLCGuard = true
+	d = computeNextMaintenanceDelay(now, false, false, false, false, false, pol, now, now, now, now, now, now, now)
+	if d != islcFastCheckInterval {
+		t.Fatalf("with ISLC enabled & TrayRefreshSeconds=30, delay=%v, want %v", d, islcFastCheckInterval)
+	}
+
+	// With all fast guards off and TrayRefreshSeconds=10s (AC slow=10s), sleep full 10s for low power.
+	pol.EnableISLCGuard = false
+	pol.TrayRefreshSeconds = 10
+	d = computeNextMaintenanceDelay(now, false, false, false, false, false, pol, now, now, now, now, now, now, now)
+	if d != 10*time.Second {
+		t.Fatalf("with fast guards off & TrayRefreshSeconds=10, delay=%v, want 10s", d)
+	}
+
+	// Display off always freezes to 15s regardless of fast guards.
+	pol.EnableProBalance = true
+	d = computeNextMaintenanceDelay(now, true, false, false, true, false, pol, now, now, now, now, now, now, now)
+	if d != 15*time.Second {
+		t.Fatalf("with display off, delay=%v, want 15s", d)
+	}
+}
+
+func TestProBalanceScalingCeilingBusyReleaseAndGraceRestore(t *testing.T) {
+	snap := NewSnapshotter()
+	led := NewLedger()
+	led.procOps = &procPolicyOps{
+		openVerified:  func(pid uint32, ct int64) (uintptr, error) { return uintptr(pid), nil },
+		closeHandle:   func(h uintptr) {},
+		getMemPrio:    func(h uintptr) (uint32, error) { return winapi.MemoryPriorityNormal, nil },
+		setMemPrio:    func(h uintptr, prio uint32) error { return nil },
+		getPrioClass:  func(h uintptr) uint32 { return winapi.NormalPriorityClass },
+		setPrioClass:  func(h uintptr, prio uint32) error { return nil },
+		getIoPrio:     func(h uintptr) (uint32, error) { return winapi.IoPriorityNormal, nil },
+		setIoPrio:     func(h uintptr, ioPrio uint32) error { return nil },
+		getPowerThrot: func(h uintptr) (winapi.ProcessPowerThrottlingState, error) { return winapi.ProcessPowerThrottlingState{}, nil },
+		setPowerThrot: func(h uintptr, ctrl, state uint32) error { return nil },
+	}
+	reap := NewReaper(snap, led)
+
+	// 1. Respect EcoCPUCeilingPct > 0 (e.g. "后台保护" = 5% protects a 30% background compiler).
+	cfg := config.Default()
+	cfg.ACBackgroundEco = true
+	cfg.ACGraceSeconds = 60
+	cfg.EnableProBalance = true
+	cfg.EcoCPUCeilingPct = 5
+	gov := NewGovernor(snap, led, reap, nil, cfg, nil)
+	gov.mu.Lock()
+	gov.powerState.OnBattery = false
+	gov.powerState.BatterySaverOn = false
+	gov.mu.Unlock()
+
+	kFg := ProcKey{PID: 9201, CreateTime: 10}
+	kBuild := ProcKey{PID: 9202, CreateTime: 10}
+	t0 := time.Now()
+	buildSnap := &SystemSnapshot{
+		HasCPUSample:  true,
+		NumCPU:        16,
+		ForegroundPID: 9201,
+		AliveKeys:     map[ProcKey]struct{}{kFg: {}, kBuild: {}},
+		Procs: map[uint32]*ProcEntry{
+			9201: {Key: kFg, Name: "editor.exe", CPUPercent: 35, ExemptReason: ExemptForegroundTree},
+			9202: {Key: kBuild, Name: "clang.exe", CPUPercent: 30, ExemptReason: ExemptNone},
+		},
+	}
+	gov.runProBalanceTick(buildSnap, t0)
+	if led.IsDyed(kBuild) {
+		t.Fatal("ProBalance must respect EcoCPUCeilingPct=5 and spare 30% background build")
+	}
+
+	// 2. Multi-core scaling: on 32T CPU with EcoCPUCeilingPct=0, a 10% hog (~3.2 threads) at 65% total CPU IS caught.
+	gov.mu.Lock()
+	gov.policy.EcoCPUCeilingPct = 0
+	gov.mu.Unlock()
+	snap32 := &SystemSnapshot{
+		HasCPUSample:  true,
+		NumCPU:        32,
+		ForegroundPID: 9201,
+		AliveKeys:     map[ProcKey]struct{}{kFg: {}, kBuild: {}},
+		Procs: map[uint32]*ProcEntry{
+			9201: {Key: kFg, Name: "game.exe", CPUPercent: 55, ExemptReason: ExemptForegroundTree},
+			9202: {Key: kBuild, Name: "updater.exe", CPUPercent: 10, ExemptReason: ExemptNone},
+		},
+	}
+	gov.runProBalanceTick(snap32, t0)
+	if !led.IsDyed(kBuild) {
+		t.Fatal("ProBalance on 32-thread CPU should catch 10% (~3.2-thread) background hog at 65% total CPU")
+	}
+
+	// 3. Busy-idle release + grace-aware restore under ACBackgroundEco=true (60s grace):
+	//    Even while game keeps totalCPU=62%, when updater drops to 0.1% for 12s and grace (60s) hasn't elapsed,
+	//    ProBalance must RESTORE it instead of abandoning it permanently in EcoQoS.
+	idleWhileGaming := &SystemSnapshot{
+		HasCPUSample:  true,
+		NumCPU:        32,
+		ForegroundPID: 9201,
+		AliveKeys:     map[ProcKey]struct{}{kFg: {}, kBuild: {}},
+		Procs: map[uint32]*ProcEntry{
+			9201: {Key: kFg, Name: "game.exe", CPUPercent: 62, ExemptReason: ExemptForegroundTree},
+			9202: {Key: kBuild, Name: "updater.exe", CPUPercent: 0.1, ExemptReason: ExemptNone},
+		},
+	}
+	gov.runProBalanceTick(idleWhileGaming, t0.Add(2*time.Second))
+	if !led.IsDyed(kBuild) {
+		t.Fatal("ProBalance released busy-idle process before 12s hysteresis window")
+	}
+	gov.runProBalanceTick(idleWhileGaming, t0.Add(15*time.Second))
+	if led.IsDyed(kBuild) {
+		t.Fatal("ProBalance failed to restore quiet process under ACBackgroundEco=true before ACGraceSeconds elapsed")
+	}
+
+	// 4. On 4-thread CPU, a solo 25% process on an otherwise idle machine (totalCPU=25%) must NOT false-trigger.
+	kSolo := ProcKey{PID: 9203, CreateTime: 10}
+	snap4Idle := &SystemSnapshot{
+		HasCPUSample:  true,
+		NumCPU:        4,
+		ForegroundPID: 9201,
+		AliveKeys:     map[ProcKey]struct{}{kFg: {}, kSolo: {}},
+		Procs: map[uint32]*ProcEntry{
+			9201: {Key: kFg, Name: "editor.exe", CPUPercent: 1, ExemptReason: ExemptForegroundTree},
+			9203: {Key: kSolo, Name: "sync.exe", CPUPercent: 25, ExemptReason: ExemptNone},
+		},
+	}
+	gov.runProBalanceTick(snap4Idle, t0.Add(20*time.Second))
+	if led.IsDyed(kSolo) {
+		t.Fatal("ProBalance on 4T CPU falsely restrained 1-core (25%) background process while system was 74% idle")
+	}
+
+	// 5. Disabling ProBalance via ApplyPolicy restores ProBalance-dyed process even when ACBackgroundEco=true.
+	gov.runProBalanceTick(snap32, t0.Add(25*time.Second))
+	if !led.IsDyed(kBuild) {
+		t.Fatal("expected kBuild restrained before disable test")
+	}
+	offCfg := cfg
+	offCfg.EcoCPUCeilingPct = 0
+	offCfg.ACBackgroundEco = true
+	offCfg.EnableProBalance = false
+	gov.ApplyPolicy(offCfg)
+	if led.IsDyed(kBuild) {
+		t.Fatal("disabling EnableProBalance failed to restore ProBalance-restrained process under ACBackgroundEco=true")
+	}
+}
+
+func TestExtGuardDirectCapQueriesLiveWSAndCustomWhitelistExemptsWildcardCaps(t *testing.T) {
+	// 1. ApplyProcessMemoryCap queries live WS via queryWSBytes and triggers 90% hard-cap dip when over budget.
+	ext := NewExtGuard(nil)
+	var hardCaps []uintptr
+	ext.capOps = &capWinAPIOps{
+		openQuota:      func(pid uint32, ct int64) (uintptr, error) { return uintptr(pid), nil },
+		closeHandle:    func(h uintptr) {},
+		getWSQuota:     func(h uintptr) (uintptr, uintptr, uint32, error) { return 200 * 1024, 1400 * 1024, 0, nil },
+		queryWSBytes:   func(h uintptr) (uintptr, error) { return 400 << 20, nil }, // 400 MB live WS > 256 MB cap
+		hardCapWS:      func(h uintptr, maxBytes uintptr) error { hardCaps = append(hardCaps, maxBytes); return nil },
+		restoreWSQuota: func(h uintptr, origMin, origMax uintptr, origFlags uint32) error { return nil },
+		emptyWS:        func(h uintptr) error { return nil },
+		createJob:      func() (uintptr, error) { return 1, nil },
+		setJobMemLimit: func(hJob uintptr, maxBytes uintptr) error { return nil },
+		assignPIDToJob: func(hJob uintptr, pid uint32, ct int64) error { return nil },
+	}
+	kDirect := ProcKey{PID: 9301, CreateTime: 10}
+	if err := ext.ApplyProcessMemoryCap(kDirect, "heavy.exe", 256); err != nil {
+		t.Fatalf("ApplyProcessMemoryCap failed: %v", err)
+	}
+	if len(hardCaps) < 3 || hardCaps[1] >= hardCaps[2] {
+		t.Fatalf("ApplyProcessMemoryCap did not trigger 90%% over-budget dip using live WS: hardCaps=%v", hardCaps)
+	}
+
+	// 2. EnforcePersistentCaps exempts ExemptCustomWhitelist from wildcard caps, while keeping explicit exact caps.
+	ext2 := NewExtGuard(map[string]int{
+		"*electron*.exe": 512,
+		"chrome.exe":     1024,
+	})
+	ext2.capOps = ext.capOps
+	kWLWild := ProcKey{PID: 9302, CreateTime: 10}
+	kWLExact := ProcKey{PID: 9303, CreateTime: 10}
+	kNormalWild := ProcKey{PID: 9304, CreateTime: 10}
+	snap := &SystemSnapshot{
+		AliveKeys: map[ProcKey]struct{}{kWLWild: {}, kWLExact: {}, kNormalWild: {}},
+		Procs: map[uint32]*ProcEntry{
+			9302: {Key: kWLWild, Name: "my-electron.exe", LowerName: "my-electron.exe", PrivateWSBytes: 200 << 20, ExemptReason: ExemptCustomWhitelist},
+			9303: {Key: kWLExact, Name: "chrome.exe", LowerName: "chrome.exe", PrivateWSBytes: 200 << 20, ExemptReason: ExemptCustomWhitelist},
+			9304: {Key: kNormalWild, Name: "other-electron.exe", LowerName: "other-electron.exe", PrivateWSBytes: 200 << 20, ExemptReason: ExemptNone},
+		},
+	}
+	ext2.EnforcePersistentCaps(snap)
+	if ext2.ActiveCapMB(kWLWild) != 0 {
+		t.Fatalf("custom-whitelisted process must be exempt from wildcard cap, got %d MB", ext2.ActiveCapMB(kWLWild))
+	}
+	if ext2.ActiveCapMB(kWLExact) != 1024 {
+		t.Fatalf("explicit exact cap on custom-whitelisted chrome.exe should still apply, got %d MB", ext2.ActiveCapMB(kWLExact))
+	}
+	if ext2.ActiveCapMB(kNormalWild) != 512 {
+		t.Fatalf("non-whitelisted wildcard match should be capped at 512 MB, got %d MB", ext2.ActiveCapMB(kNormalWild))
+	}
+}
