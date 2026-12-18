@@ -538,7 +538,7 @@ func (s *Shell) renderSettingsTab(c *ui.Context) {
 					ui.Divider(c)
 					compactTogglePair(c,
 						"待写入内存页（后台异步）", &s.cfg.CleanAreas.ModifiedList,
-						"注册表缓存", &s.cfg.CleanAreas.RegistryCache,
+						"注册表缓存（后台异步）", &s.cfg.CleanAreas.RegistryCache,
 						&dirty,
 					)
 					ui.Divider(c)

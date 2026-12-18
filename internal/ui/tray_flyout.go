@@ -656,6 +656,7 @@ func (s *Shell) renderTrayFlyout(c *ui.Context) {
 			if paused {
 				if iconLabelButton(c, icoPlay, "恢复运行", false).Padding(4, 9).Clicked() {
 					s.gov.TogglePauseFor(30 * time.Minute)
+					s.updateTrayAppearance(true)
 					s.invalidateFlyout()
 					s.invalidateWindow()
 				}

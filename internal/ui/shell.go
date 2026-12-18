@@ -1786,13 +1786,13 @@ func (s *Shell) buildTrayContextMenu() *mygo.Menu {
 			Click:   toggleArea(func(a *config.CleanAreas) { a.ModifiedList = !a.ModifiedList }),
 		},
 		{
-			Label:   "注册表缓存",
+			Label:   "注册表缓存（后台异步）",
 			Type:    mygo.MenuItemCheckbox,
 			Checked: s.cfg.CleanAreas.RegistryCache,
 			Click:   toggleArea(func(a *config.CleanAreas) { a.RegistryCache = !a.RegistryCache }),
 		},
 		{
-			Label:   "合并重复内存页",
+			Label:   "合并重复内存页（后台异步）",
 			Type:    mygo.MenuItemCheckbox,
 			Checked: s.cfg.CleanAreas.CombinePages,
 			Click:   toggleArea(func(a *config.CleanAreas) { a.CombinePages = !a.CombinePages }),
@@ -2724,6 +2724,8 @@ func (s *Shell) view(c *ui.Context) {
 				if paused {
 					if iconLabelButton(c, icoPlay, "恢复运行", false).FillWidth().Justify(ui.Center).Clicked() {
 						s.gov.TogglePauseFor(30 * time.Minute)
+						s.updateTrayAppearance(true)
+						s.invalidateFlyout()
 						c.Toast("已恢复自动优化")
 					}
 				} else {

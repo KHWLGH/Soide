@@ -37,7 +37,7 @@
 
 **Soide** 是一款面向 Windows 10 / 11 x64 的纯原生系统资源治理工具，基于 **Go（`CGO_ENABLED=0`）** 与 [`egoist/mygo`](https://github.com/egoist/mygo) Direct3D 11 / Mica 引擎构建，不依赖 WebView、Electron 或外部运行库，单文件体积约 **16 MB**。
 
-它将 **9 项内核级内存清理**、**事件驱动后台 EcoQoS 节能与离电深省**、**无 OOM 物理内存控载限额** 与 **WSL2 页缓存按需释放** 整合在同一轻量守护进程中。在持续削减冗余占用与后台发热的同时，通过全屏游戏检测、全设备音视频感知、前台进程树保护与内置微白名单保持前台零打扰，并在退出或异常恢复时执行全量无损回滚。
+它融合了 **两阶段 9 项内核级内存清理**、**ProBalance 动态抗卡顿与四层后台节能**、**无 OOM 物理内存控载限额** 与 **WSL2 页缓存按需释放** 于同一轻量守护进程中。在持续削减冗余占用与后台发热的同时，通过冷热分层工作集保护、全屏游戏检测、全设备音视频感知、零延迟前台进程树恢复与内置微白名单保持前台跟手零打扰，并在退出或异常恢复时执行全量无损回滚。
 
 > [!NOTE]
 > 默认便携运行：优先读写程序同目录的 `config.json` 与滚动日志 `soide.log`；当安装目录只读时自动回退至 `%APPDATA%\Soide`。
@@ -87,12 +87,12 @@
 <table>
   <tr>
     <td width="50%" valign="top">
-      <strong>🧹 9 项内存清理与三模式收割</strong><br /><br />
-      提供快速清理、全 9 项深度清理与托盘单项立即清理，覆盖后台工作集、系统工作集、系统文件缓存、修改的文件缓存（卷级刷盘）、低优/全部待机缓存、待写入页、注册表缓存与合并重复页；支持高内存阈值触发、定时清理与 ISLC 待机缓存膨胀守护。
+      <strong>🧹 两阶段 9 项内存清理与冷热分层</strong><br /><br />
+      提供两阶段快速清理、全 9 项深度清理与托盘单项立即清理：阶段 1 低延迟并行修剪非豁免后台工作集（≥ 4 MB 与非关键 Session 0 服务）、系统文件缓存与低优待机缓存，阶段 2 在后台异步执行待写入页、注册表缓存与重复页合并并自动合并释放量；配合冷热分层保护、精准硬错误反弹退避与两级 ISLC 缓存防卡顿守护。
     </td>
     <td width="50%" valign="top">
-      <strong>🍃 事件驱动后台节能与离电深省</strong><br /><br />
-      通过 WinEvent 钩子零轮询追踪前台切换，对后台非豁免进程按宽限期施加 EcoQoS、调度优先级与内存优先级三层染色。内置「能源之星强力 / 均衡默认 / 后台保护」三套方案，离电时可选自动切换能效模式、关闭 CPU 睿频、限制最大处理器性能、降 60Hz 与息屏节能。
+      <strong>🍃 ProBalance 抗卡顿、四层节能与离电深省</strong><br /><br />
+      内置 ProBalance 动态抗卡顿守护，系统 CPU 繁忙时以 0s 宽限期瞬间压制高负载后台进程；结合 WinEvent 钩子零轮询追踪前台切换与 <0.1ms 零延迟前台恢复，施加 EcoQoS、调度优先级、内存优先级与磁盘 I/O 优先级四层染色。提供「流畅优先 / 强力省电 / 均衡默认 / 后台保护」四套方案，支持全屏 1ms 高精度定时器与离电深省。
     </td>
   </tr>
   <tr>
@@ -102,13 +102,13 @@
     </td>
     <td width="50%" valign="top">
       <strong>🔒 物理控载限额与 WSL2 释放</strong><br /><br />
-      默认采用无 OOM 崩溃的「物理控载」模式（Working Set 硬顶 + 达 88% 自动软回收 + 多进程总限额按比例分配），按需可切换至 Job Object 虚拟提交「严格硬顶」；支持仅对运行中的 WSL2 发行版主动释放 Linux 页缓存并紧缩 Hyper-V 内存气泡。
+      默认采用无 OOM 崩溃的「物理控载」模式（Working Set 硬顶 + 超标温和压回 90% + 多进程总限额按比例分配），按需可切换至 Job Object 虚拟提交「严格硬顶」；支持仅对运行中的 WSL2 发行版主动释放 Linux 页缓存并紧缩 Hyper-V 内存气泡。
     </td>
   </tr>
   <tr>
     <td width="50%" valign="top">
-      <strong>📊 原生 Mica 控制台与 64×64 矢量托盘</strong><br /><br />
-      Direct3D 11 / Windows 11 Mica 原生主窗提供概览、进程、名单、日志、设置与关于六大视图；托盘区实时渲染 64×64 抗锯齿数字百分比与压力条，支持自定义刷新间隔与警告/危险色阈值、息屏零唤醒、亚克力悬浮面板、全局热键与静音系统通知。
+      <strong>📊 原生 Mica / 纯色控制台与持久化悬浮面板</strong><br /><br />
+      Direct3D 11 原生主窗提供概览、进程、名单、日志、设置与关于六大视图，全列表虚拟化并支持「系统模糊 / 高性能纯色」材质切换；托盘区实时渲染 64×64 抗锯齿数字百分比与压力条，搭配可复用持久化悬浮面板、自定义刷新与色阶阈值、息屏零唤醒、全局热键与静音通知。
     </td>
     <td width="50%" valign="top">
       <strong>⚡ 免 UAC 开机自启与无损回滚</strong><br /><br />
@@ -123,8 +123,8 @@
 flowchart LR
   EVT["WinEvent 前台钩子 · 电源回调<br/>低内存内核事件 · 托盘与全局热键"] --> GOV["Governor 调度核心<br/>状态机 · 定时巡检 · 优雅取消"]
   GOV --> SNAP["Snapshotter 系统快照<br/>NT 进程树 · 音频会话 · 全屏检测"]
-  SNAP --> REAP["Reaper 内存收割机<br/>9 项内核清理 · 反弹退避冷却"]
-  SNAP --> LED["Ledger 无损回滚账本<br/>EcoQoS / 优先级 / 离电配置还原"]
+  SNAP --> REAP["Reaper 内存收割机<br/>两阶段 9 项清理 · 冷热分层与退避"]
+  SNAP --> LED["Ledger 无损回滚账本<br/>四层节能染色 · 1ms 定时器 · 离电还原"]
   SNAP --> EXT["ExtGuard 扩展守护<br/>物理控载 / Job 硬顶 · WSL2 释放"]
   GOV <--> UI["MyGo D3D11 / Mica 原生界面<br/>主控台 · 64×64 矢量托盘 · 悬浮面板"]
   REAP & LED & EXT --> WIN["Win32 / NTDLL / COM 零 CGO 层"]
@@ -191,7 +191,7 @@ go build -trimpath -ldflags="-w -H=windowsgui" -o dist\soide.exe ./cmd/soide
 | [使用指南](docs/GUIDE.md) | 命令行参数、六大视图与托盘悬浮面板、9 项清理与三模式、节能方案、名单与限额、热键及故障排查 |
 | [技术架构](docs/ARCHITECTURE.md) | 目录与模块划分、事件驱动并发模型、内存收割与退避冷却、物理控载引擎、零扰保护及零 CGO 系统边界 |
 | [开发与构建](docs/DEVELOPMENT.md) | 环境准备、`build.ps1` 与 PE `.syso` 原理、应用图标更新脚本、测试分布与发版更新日志流程 |
-| [更新日志](CHANGELOG.md) | 版本发布索引与各版本变更正文（[Unreleased](changelog/unreleased/zh-CN.md) · [0.1.0](changelog/0.1.0/zh-CN.md)） |
+| [更新日志](CHANGELOG.md) | 版本发布索引与各版本变更正文（[Unreleased](changelog/unreleased/zh-CN.md) · [0.1.1](changelog/0.1.1/zh-CN.md) · [0.1.0](changelog/0.1.0/zh-CN.md)） |
 
 ## 开源协议
 
